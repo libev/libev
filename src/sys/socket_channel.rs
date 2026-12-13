@@ -14,7 +14,6 @@
  * limitations under the License.
  */
 
-use crate::SocketManager;
 use crate::entities::channel::mixin::middleman::BufferedChannelMixin;
 use crate::handle::SocketHandler;
 use crate::handle::event::Event;
@@ -22,19 +21,21 @@ use crate::handle::socket;
 use crate::handle::{self, ConnectFuture, READABLE, WRITABLE};
 use crate::utils::buffer;
 use crate::utils::concurrent::{CompletableFuture, ScheduledExecutorService};
+use crate::{Manager, ManagerBase};
 use bytes::BytesMut;
 use log::debug;
+use socket2::{SockAddr, Socket};
 use std::io::{self, IoSlice, Write};
 use std::mem;
-use std::net::{Shutdown, SocketAddr, TcpStream};
+use std::net::{Shutdown, SocketAddr};
 use std::os::fd::{AsFd, BorrowedFd};
 use std::rc::Rc;
 use std::time::Duration;
 
 pub struct SocketChannel {
-    socket: TcpStream,
+    socket: Socket,
     channel: Rc<BufferedChannelMixin>,
-    socket_address: Option<SocketAddr>,
+    socket_address: Option<SockAddr>,
     sending: usize,
     packet: Vec<BytesMut>,
     flags: u32,
@@ -51,9 +52,12 @@ impl Drop for SocketChannel {
 }
 
 impl SocketChannel {
-    pub(crate) fn new(socket: TcpStream, socket_manager: SocketManager) -> Self {
+    pub(crate) fn new(socket: Socket, socket_manager: Manager) -> Self {
         // A connection that is accepted has its peer already
-        let remote_address = socket.peer_addr().ok();
+        let remote_address = socket
+            .peer_addr()
+            .ok()
+            .and_then(|address| address.as_socket());
         Self::create(
             socket,
             None,
@@ -65,25 +69,26 @@ impl SocketChannel {
 
     /// A channel that connects to the address, and completes the `connection` once it has or has not.
     pub(crate) fn connect(
-        socket: TcpStream,
-        address: SocketAddr,
-        socket_manager: SocketManager,
+        socket: Socket,
+        address: SockAddr,
+        socket_manager: Manager,
         connection: CompletableFuture<()>,
     ) -> Self {
+        let remote_address = address.as_socket();
         Self::create(
             socket,
             Some(address),
-            Some(address),
+            remote_address,
             socket_manager,
             ConnectFuture::new(connection),
         )
     }
 
     fn create(
-        socket: TcpStream,
-        socket_address: Option<SocketAddr>,
+        socket: Socket,
+        socket_address: Option<SockAddr>,
         remote_address: Option<SocketAddr>,
-        socket_manager: SocketManager,
+        socket_manager: Manager,
         connection: ConnectFuture,
     ) -> Self {
         Self {
@@ -125,15 +130,12 @@ impl SocketChannel {
     }
 
     fn ready(&mut self, manager: &mut ScheduledExecutorService) -> io::Result<bool> {
-        let socket_manager = self.channel.socket_manager();
-        socket::init(
-            &self.socket,
-            socket_manager.tcp_no_delay(),
-            socket_manager.is_keep_alive_enabled(),
-            socket_manager.keep_alive(),
-            socket_manager.close_timeout(),
-        )?;
-        self.channel.ready(manager, self.socket.local_addr().ok());
+        socket::init(&self.socket, self.channel.socket_manager())?;
+        let local_address = self.socket.local_addr().ok();
+        self.channel.ready(
+            manager,
+            local_address.and_then(|address| address.as_socket()),
+        );
         self.execute(manager)
     }
 
@@ -280,11 +282,11 @@ impl SocketHandler for SocketChannel {
     }
 
     fn on_registered(&mut self, manager: &mut ScheduledExecutorService) -> io::Result<bool> {
-        match self.socket_address {
+        match &self.socket_address {
             Some(address) => {
                 // A connection that is refused right away, for example to a closed port of this machine on some
                 // systems, is reported to the future of the connection like one that is refused later
-                match socket::connect(&self.socket, &address) {
+                match socket::connect(&self.socket, address) {
                     Ok(true) => return self.on_connected(manager),
                     Ok(false) => {}
                     Err(error) => {

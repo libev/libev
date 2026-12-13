@@ -408,7 +408,9 @@ mod tests {
 
         #[cfg(windows)]
         fn on_registered(&mut self, manager: &mut ScheduledExecutorService) -> io::Result<bool> {
-            manager.accept(&self.listener).map(|_| true)
+            manager
+                .accept(&socket2::SockRef::from(&self.listener))
+                .map(|_| true)
         }
 
         #[cfg(unix)]
@@ -430,9 +432,12 @@ mod tests {
             manager: &mut ScheduledExecutorService,
             data: Completion,
         ) -> io::Result<bool> {
-            let stream = socket::accepted(&self.listener, &mut *Event::from_completion(data)?)?;
-            manager.register(Box::new(MessageCreateHandler { stream }))?;
-            manager.accept(&self.listener)?;
+            let listener = socket2::SockRef::from(&self.listener);
+            let stream = socket::accepted(&listener, &mut *Event::from_completion(data)?)?;
+            manager.register(Box::new(MessageCreateHandler {
+                stream: TcpStream::from(stream),
+            }))?;
+            manager.accept(&listener)?;
             Ok(true)
         }
     }

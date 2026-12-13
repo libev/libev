@@ -14,7 +14,6 @@
  * limitations under the License.
  */
 
-use crate::SocketManager;
 use crate::entities::Snowflake;
 use crate::entities::channel::Channel;
 use crate::entities::channel::concrete::ThreadChannel;
@@ -26,6 +25,7 @@ use crate::requests::sockactions::MessageCreateAction;
 use crate::requests::{Command, Parent, WriteCompletion, send};
 use crate::utils::Buffer;
 use crate::utils::{EventQueue, Payload};
+use crate::{Manager, ManagerBase};
 use futures_sink::Sink;
 use std::any::Any;
 use std::cell::RefCell;
@@ -46,7 +46,7 @@ use typedmap::TypedDashMap;
 ///
 /// [`ListenerAdapter`]: crate::hooks::ListenerAdapter
 pub struct BufferedChannel<N, P> {
-    socket_manager: SocketManager,
+    socket_manager: Manager,
     buffer: Rc<RefCell<Buffer>>,
     thread_channel: ThreadChannel<N, P>,
     next: Rc<EventQueue<N>>,
@@ -69,7 +69,7 @@ impl<N, P> Clone for BufferedChannel<N, P> {
 
 impl<N, P> BufferedChannel<N, P> {
     pub(crate) fn new(
-        socket_manager: SocketManager,
+        socket_manager: Manager,
         buffer: Rc<RefCell<Buffer>>,
         thread_channel: ThreadChannel<N, P>,
         next: Rc<EventQueue<N>>,
@@ -85,8 +85,8 @@ impl<N, P> BufferedChannel<N, P> {
         }
     }
 
-    /// Returns the [`SocketManager`] instance of this channel.
-    pub fn socket_manager(&self) -> &SocketManager {
+    /// Returns the [`Manager`] instance of this channel.
+    pub fn manager(&self) -> &Manager {
         &self.socket_manager
     }
 
@@ -100,19 +100,22 @@ impl<N, P> BufferedChannel<N, P> {
     /// The address of the remote side of this channel.
     ///
     /// It is the address that the channel was asked to connect to by [`SocketManager::connect`], or the address that
-    /// its connection was accepted from. It is `None` if the socket is not connected.
+    /// its connection was accepted from. It is `None` if the socket is not connected, or is not a TCP socket.
+    ///
+    /// [`SocketManager::connect`]: crate::SocketManager::connect
     pub fn remote_address(&self) -> Option<SocketAddr> {
         self.thread_channel.remote_address()
     }
 
     /// The local address of this channel.
     ///
-    /// It is the address that the socket is bound to, known once the channel is ready. It is `None` before that.
+    /// It is the address that the socket is bound to, known once the channel is ready. It is `None` before that, or if
+    /// the socket is not a TCP socket.
     pub fn local_address(&self) -> Option<SocketAddr> {
         self.thread_channel.local_address()
     }
 
-    /// The data mappings to use in [`SocketManager`], shared by all of its channels.
+    /// The data mappings to use in [`Manager`], shared by all of its channels.
     pub fn context_map(&self) -> &TypedDashMap {
         self.socket_manager.context_map()
     }
@@ -209,8 +212,8 @@ impl<N, P> BufferedChannel<N, P> {
     /// Slow mode starts when the queue of pending messages is larger than the [`large_threshold`], and ends when it
     /// is smaller than the [`threshold`] again.
     ///
-    /// [`large_threshold`]: SocketManager::large_threshold
-    /// [`threshold`]: SocketManager::threshold
+    /// [`large_threshold`]: ManagerBase::large_threshold
+    /// [`threshold`]: ManagerBase::threshold
     pub fn is_locked(&self) -> bool {
         self.buffer.borrow().is_slowmode()
     }
@@ -361,11 +364,13 @@ mod tests {
 
     #[test]
     fn send() {
-        let socket_manager = DefaultSocketManagerBuilder::new()
-            .set_socket_pool(ScheduledThreadPoolExecutor::new(1, 64).unwrap())
-            .add_event_listener_provider(|| GenericEventAdapter)
-            .build()
-            .unwrap();
+        let socket_manager = crate::Manager::Socket(
+            DefaultSocketManagerBuilder::new()
+                .set_socket_pool(ScheduledThreadPoolExecutor::new(1, 64).unwrap())
+                .add_event_listener_provider(|| GenericEventAdapter)
+                .build()
+                .unwrap(),
+        );
         let buffer = Rc::default();
         let port = std::sync::Arc::new(crate::handle::CompletionService::new_factory()(8).unwrap());
         let thread_channel = ThreadChannel::new(

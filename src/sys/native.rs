@@ -14,12 +14,12 @@
  * limitations under the License.
  */
 
-use crate::SocketManager;
+use crate::Manager;
 use crate::utils::concurrent::{
     CompletableFuture, ExecutorCompletionService, ScheduledExecutorService,
 };
+use socket2::{SockAddr, Socket};
 use std::io;
-use std::net::{SocketAddr, TcpListener, TcpStream};
 #[cfg(target_os = "linux")]
 use std::os::fd::AsFd;
 #[cfg(any(target_os = "macos", target_os = "freebsd"))]
@@ -280,14 +280,14 @@ pub(crate) fn submit<S: AsRawFd>(
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn as_socket(stream: &TcpStream) -> BorrowedSocket<'_> {
+pub(crate) fn as_socket(stream: &Socket) -> BorrowedSocket<'_> {
     stream.as_fd()
 }
 
 pub(crate) fn bind(
     pool: &ExecutorCompletionService,
-    listener: TcpListener,
-    socket_manager: SocketManager,
+    listener: Socket,
+    socket_manager: Manager,
 ) -> Receiver<io::Result<()>> {
     #[cfg(target_os = "linux")]
     if pool.port().is_io_uring() {
@@ -299,9 +299,9 @@ pub(crate) fn bind(
 
 pub(crate) fn connect(
     pool: &ExecutorCompletionService,
-    socket: TcpStream,
-    address: SocketAddr,
-    socket_manager: SocketManager,
+    socket: Socket,
+    address: SockAddr,
+    socket_manager: Manager,
     connection: CompletableFuture<()>,
 ) -> Receiver<io::Result<()>> {
     #[cfg(target_os = "linux")]
@@ -327,8 +327,8 @@ pub(crate) fn connect(
 
 pub(crate) fn register(
     pool: &ExecutorCompletionService,
-    stream: TcpStream,
-    socket_manager: SocketManager,
+    stream: Socket,
+    socket_manager: Manager,
 ) -> Receiver<io::Result<()>> {
     #[cfg(target_os = "linux")]
     if pool.port().is_io_uring() {

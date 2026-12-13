@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-use crate::SocketManager;
+use crate::Manager;
 use crate::entities::channel::concrete::ThreadChannel;
 use crate::entities::channel::mixin::middleman::BufferedChannelMixin;
 use crate::events::GenericEvent;
@@ -67,7 +67,7 @@ impl<T> Default for EventQueue<T> {
 
 pub type EventManagerProvider = Arc<
     dyn Fn(
-            &SocketManager,
+            &Manager,
             &Rc<RefCell<Buffer>>,
             &ThreadChannel<BytesMut, BytesMut>,
             &Rc<EventQueue<BytesMut>>,

@@ -14,10 +14,10 @@
  * limitations under the License.
  */
 
-use crate::SocketManager;
+use crate::Manager;
 use crate::utils::concurrent::{CompletableFuture, ExecutorCompletionService};
+use socket2::{SockAddr, Socket};
 use std::io;
-use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::windows::io::AsSocket;
 pub use std::os::windows::io::BorrowedSocket;
 use std::sync::mpsc::Receiver;
@@ -64,23 +64,23 @@ mod socket_channel;
 pub use socket_channel::SocketChannel;
 mod server_socket_channel;
 pub use server_socket_channel::ServerSocketChannel;
-pub(crate) fn as_socket(stream: &TcpStream) -> BorrowedSocket<'_> {
+pub(crate) fn as_socket(stream: &Socket) -> BorrowedSocket<'_> {
     stream.as_socket()
 }
 
 pub(crate) fn bind(
     pool: &ExecutorCompletionService,
-    listener: TcpListener,
-    socket_manager: SocketManager,
+    listener: Socket,
+    socket_manager: Manager,
 ) -> Receiver<io::Result<()>> {
     pool.register(move || Box::new(ServerSocketChannel::new(listener, socket_manager)))
 }
 
 pub(crate) fn connect(
     pool: &ExecutorCompletionService,
-    socket: TcpStream,
-    address: SocketAddr,
-    socket_manager: SocketManager,
+    socket: Socket,
+    address: SockAddr,
+    socket_manager: Manager,
     connection: CompletableFuture<()>,
 ) -> Receiver<io::Result<()>> {
     pool.register(move || {

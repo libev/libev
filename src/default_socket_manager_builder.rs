@@ -14,7 +14,6 @@
  * limitations under the License.
  */
 
-use crate::SocketManager;
 use crate::entities::channel::concrete::ThreadChannel;
 use crate::events::Sealed;
 use crate::handle::socket;
@@ -26,6 +25,7 @@ use crate::utils::config::{SocketConfig, ThreadingConfig};
 use crate::utils::{
     EventManager, EventManagerProvider, EventManagerProxy, EventQueue, InterfacedEventManager,
 };
+use crate::{Manager, SocketManager};
 use bytes::BytesMut;
 use std::any::Any;
 use std::cell::RefCell;
@@ -34,9 +34,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
-type PipelineFactory<P> = Arc<
+pub(crate) type PipelineFactory<P> = Arc<
     dyn Fn(
-            &SocketManager,
+            &Manager,
             &Rc<RefCell<Buffer>>,
             &ThreadChannel<BytesMut, BytesMut>,
             &Rc<EventQueue<BytesMut>>,
@@ -190,8 +190,8 @@ impl<P: EventManager> DefaultSocketManagerBuilder<P> {
         self
     }
 
-    /// Sets the maximum time that [`SocketManager::shutdown`] and a closed channel wait for pending messages, before
-    /// the connections are closed and the pools are shut down.
+    /// Sets the maximum time that [`shutdown`](crate::ManagerBase::shutdown) and a closed channel wait for pending
+    /// messages, before the connections are closed and the pools are shut down.
     ///
     /// Default: `15` seconds
     pub fn set_shutdown_timeout(mut self, shutdown_timeout: Duration) -> Self {

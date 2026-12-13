@@ -18,9 +18,8 @@ use bytes::BytesMut;
 use rustix::io::Errno;
 #[cfg(not(target_os = "macos"))]
 use rustix::net::SocketFlags;
-use socket2::{Domain, SockAddr, SockRef, Socket, Type};
+use socket2::{Domain, SockAddr, Socket, Type};
 use std::io;
-use std::net::{SocketAddr, TcpListener, TcpStream};
 
 fn new_socket(domain: Domain) -> io::Result<Socket> {
     #[cfg(target_os = "macos")]
@@ -63,13 +62,15 @@ pub(crate) fn somaxconn() -> i32 {
 }
 
 pub(crate) fn listener(
-    address: &SocketAddr,
+    address: &SockAddr,
     backlog: i32,
     is_address_shared: bool,
     is_fallback_enabled: bool,
-) -> io::Result<TcpListener> {
-    let listener = new_socket(Domain::for_address(*address))?;
-    listener.set_reuse_address(true)?;
+) -> io::Result<Socket> {
+    let listener = new_socket(address.domain())?;
+    if !address.is_unix() {
+        listener.set_reuse_address(true)?;
+    }
     if is_address_shared {
         #[cfg(target_os = "freebsd")]
         listener.set_reuse_port_lb(true)?;
@@ -79,13 +80,13 @@ pub(crate) fn listener(
     if address.is_ipv6() {
         listener.set_only_v6(!is_fallback_enabled)?;
     }
-    listener.bind(&SockAddr::from(*address))?;
+    listener.bind(address)?;
     listener.listen(backlog)?;
-    Ok(TcpListener::from(listener))
+    Ok(listener)
 }
 
-pub(crate) fn client(address: &SocketAddr) -> io::Result<TcpStream> {
-    let socket = new_socket(Domain::for_address(*address))?;
+pub(crate) fn client(address: &SockAddr) -> io::Result<Socket> {
+    let socket = new_socket(address.domain())?;
     if address.is_ipv6() {
         if let Err(error) = socket.set_only_v6(false) {
             if error.raw_os_error() != Some(Errno::AFNOSUPPORT.raw_os_error()) {
@@ -93,13 +94,12 @@ pub(crate) fn client(address: &SocketAddr) -> io::Result<TcpStream> {
             }
         }
     }
-    Ok(TcpStream::from(socket))
+    Ok(socket)
 }
 
-pub(crate) fn connect(stream: &TcpStream, address: &SocketAddr) -> io::Result<bool> {
-    let address = SockAddr::from(*address);
+pub(crate) fn connect(stream: &Socket, address: &SockAddr) -> io::Result<bool> {
     loop {
-        match SockRef::from(stream).connect(&address) {
+        match stream.connect(address) {
             Ok(()) => return Ok(true),
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(error) if error.raw_os_error() == Some(Errno::INPROGRESS.raw_os_error()) => {
@@ -110,18 +110,18 @@ pub(crate) fn connect(stream: &TcpStream, address: &SocketAddr) -> io::Result<bo
     }
 }
 
-pub(crate) fn connected(stream: &TcpStream) -> io::Result<bool> {
-    match SockRef::from(stream).take_error()? {
+pub(crate) fn connected(stream: &Socket) -> io::Result<bool> {
+    match stream.take_error()? {
         None => Ok(true),
         Some(error) if error.raw_os_error() == Some(Errno::INPROGRESS.raw_os_error()) => Ok(false),
         Some(error) => Err(error),
     }
 }
 
-pub(crate) fn accept(listener: &TcpListener) -> io::Result<TcpStream> {
+pub(crate) fn accept(listener: &Socket) -> io::Result<Socket> {
     loop {
         #[cfg(target_os = "macos")]
-        let data = SockRef::from(listener).accept().and_then(|(socket, _)| {
+        let data = listener.accept().and_then(|(socket, _)| {
             socket.set_nonblocking(true)?;
             socket.set_nosigpipe(true)?;
             Ok(socket)
@@ -131,16 +131,16 @@ pub(crate) fn accept(listener: &TcpListener) -> io::Result<TcpStream> {
             .map(Socket::from)
             .map_err(io::Error::from);
         match data {
-            Ok(socket) => return Ok(TcpStream::from(socket)),
+            Ok(socket) => return Ok(socket),
             Err(error) if error.kind() != io::ErrorKind::Interrupted => return Err(error),
             Err(_) => {}
         }
     }
 }
 
-pub(crate) fn receive(stream: &TcpStream, buffer: &mut BytesMut) -> io::Result<usize> {
+pub(crate) fn receive(stream: &Socket, buffer: &mut BytesMut) -> io::Result<usize> {
     loop {
-        match SockRef::from(stream).recv(buffer.spare_capacity_mut()) {
+        match stream.recv(buffer.spare_capacity_mut()) {
             Ok(length) => {
                 // SAFETY: The receive wrote `length` bytes at the start of the spare capacity, so they are initialized
                 // and fit in the capacity.
@@ -159,8 +159,18 @@ pub(crate) use super::option::init;
 mod tests {
     use super::*;
     use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    use socket2::SockRef;
+    use std::net::{SocketAddr, TcpListener, TcpStream};
     use std::os::fd::AsFd;
     use std::time::Duration;
+
+    fn address(address: &str) -> SockAddr {
+        SockAddr::from(address.parse::<SocketAddr>().unwrap())
+    }
+
+    fn local_address(socket: &Socket) -> SocketAddr {
+        socket.local_addr().unwrap().as_socket().unwrap()
+    }
 
     fn await_ready(fd: &impl AsFd, events: PollFlags) {
         let timeout = Timespec {
@@ -178,7 +188,14 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (server, _) = listener.accept().unwrap();
-        super::init(&server, false, true, Some(Duration::from_secs(60)), None).unwrap();
+        super::super::option::set_options(
+            SockRef::from(&server),
+            false,
+            true,
+            Some(Duration::from_secs(60)),
+            None,
+        )
+        .unwrap();
 
         assert_eq!(
             SockRef::from(&server).tcp_keepalive_time().unwrap(),
@@ -188,7 +205,7 @@ mod tests {
 
     #[test]
     fn listener() {
-        let any = "127.0.0.1:0".parse().unwrap();
+        let any = address("127.0.0.1:0");
         let owned = super::listener(&any, 128, false, true).unwrap();
         assert!(super::listener(&owned.local_addr().unwrap(), 128, true, true).is_err());
 
@@ -198,40 +215,60 @@ mod tests {
 
     #[test]
     fn fallback() {
-        let any = "[::]:0".parse().unwrap();
+        let any = address("[::]:0");
         let dual = super::listener(&any, 128, false, true).unwrap();
-        let port = dual.local_addr().unwrap().port();
+        let port = local_address(&dual).port();
         assert!(TcpStream::connect(("127.0.0.1", port)).is_ok());
 
         let single = super::listener(&any, 128, false, false).unwrap();
-        assert!(SockRef::from(&single).only_v6().unwrap());
+        assert!(single.only_v6().unwrap());
     }
 
     #[test]
     fn connect() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
+        let address = SockAddr::from(listener.local_addr().unwrap());
         let client = client(&address).unwrap();
         if !super::connect(&client, &address).unwrap() {
             await_ready(&client, PollFlags::OUT);
         }
         assert!(connected(&client).unwrap());
         let (server, _) = listener.accept().unwrap();
-        assert_eq!(client.peer_addr().unwrap(), address);
-        assert_eq!(server.peer_addr().unwrap(), client.local_addr().unwrap());
+        assert_eq!(client.peer_addr().unwrap().as_socket(), address.as_socket());
+        assert_eq!(server.peer_addr().unwrap(), local_address(&client));
     }
 
     #[test]
     fn accept() {
-        let listener = super::listener(&"127.0.0.1:0".parse().unwrap(), 128, false, true).unwrap();
+        let listener = super::listener(&address("127.0.0.1:0"), 128, false, true).unwrap();
         assert_eq!(
             super::accept(&listener).unwrap_err().kind(),
             io::ErrorKind::WouldBlock
         );
-        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let client = TcpStream::connect(local_address(&listener)).unwrap();
         await_ready(&listener, PollFlags::IN);
         let server = super::accept(&listener).unwrap();
-        assert_eq!(server.peer_addr().unwrap(), client.local_addr().unwrap());
+        assert_eq!(
+            server.peer_addr().unwrap().as_socket(),
+            Some(client.local_addr().unwrap())
+        );
+    }
+
+    #[test]
+    fn unix() {
+        let path = std::env::temp_dir().join(format!("libev-socket-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let address = SockAddr::unix(&path).unwrap();
+        let listener = super::listener(&address, 128, false, true).unwrap();
+        let client = client(&address).unwrap();
+        if !super::connect(&client, &address).unwrap() {
+            await_ready(&client, PollFlags::OUT);
+        }
+        assert!(connected(&client).unwrap());
+        await_ready(&listener, PollFlags::IN);
+        let server = super::accept(&listener).unwrap();
+        assert!(server.local_addr().unwrap().is_unix());
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]
@@ -239,7 +276,7 @@ mod tests {
         use std::io::Write;
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        let (server, _) = listener.accept().unwrap();
+        let server = Socket::from(listener.accept().unwrap().0);
         client.write_all(b"hello world").unwrap();
 
         let mut buffer = BytesMut::with_capacity(5);

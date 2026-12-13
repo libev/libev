@@ -15,10 +15,10 @@
  */
 
 use bytes::BytesMut;
-use libev::DefaultSocketManagerBuilder;
 use libev::entities::channel::middleman::BufferedChannel;
 use libev::hooks::{EventListener, ListenerAdapter};
 use libev::requests::sockactions::SocketAction;
+use libev::{DefaultSocketManagerBuilder, ManagerBase};
 use std::{env, io};
 
 // Every channel uses its own clone of the listener, so it has to implement Clone

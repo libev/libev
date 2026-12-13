@@ -14,26 +14,26 @@
  * limitations under the License.
  */
 
-use crate::SocketManager;
 use crate::handle;
 use crate::handle::SocketHandler;
 use crate::handle::event::Event;
 use crate::utils::concurrent::ScheduledExecutorService;
+use crate::{Manager, ManagerBase};
 use log::warn;
+use socket2::Socket;
 use std::io;
-use std::net::{TcpListener, TcpStream};
 use std::os::fd::{AsFd, BorrowedFd, FromRawFd};
 use std::time::Duration;
 
 pub struct ServerSocketChannel {
-    listener: TcpListener,
-    socket_manager: SocketManager,
+    listener: Socket,
+    socket_manager: Manager,
     queued: usize,
     reconnect_delay: Duration,
 }
 
 impl ServerSocketChannel {
-    pub(crate) fn new(listener: TcpListener, socket_manager: SocketManager) -> Self {
+    pub(crate) fn new(listener: Socket, socket_manager: Manager) -> Self {
         let reconnect_delay = socket_manager.reconnect_delay();
         Self {
             listener,
@@ -76,7 +76,7 @@ impl SocketHandler for ServerSocketChannel {
         if let Ok(Event::IoUring(packet)) = data {
             // SAFETY: The data is `Ok` only if the result is not negative. For an accept that is a new descriptor,
             // which nothing else owns.
-            let stream = unsafe { TcpStream::from_raw_fd(packet.result()) };
+            let stream = unsafe { Socket::from_raw_fd(packet.result()) };
             let socket_manager = self.socket_manager.clone();
             let worker = self.socket_manager.worker_pool().provide();
             if !worker.port().is_io_uring() {

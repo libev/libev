@@ -14,27 +14,27 @@
  * limitations under the License.
  */
 
-use crate::SocketManager;
 use crate::handle::SocketChannel;
 use crate::handle::event::Event;
 use crate::handle::socket;
 use crate::handle::{Completion, SocketHandler};
 use crate::utils::concurrent::ScheduledExecutorService;
+use crate::{Manager, ManagerBase};
 use log::warn;
+use socket2::Socket;
 use std::io;
-use std::net::TcpListener;
 use std::os::windows::io::{AsSocket, BorrowedSocket};
 use std::time::Duration;
 
 pub struct ServerSocketChannel {
-    listener: TcpListener,
-    socket_manager: SocketManager,
+    listener: Socket,
+    socket_manager: Manager,
     queued: usize,
     reconnect_delay: Duration,
 }
 
 impl ServerSocketChannel {
-    pub(crate) fn new(listener: TcpListener, socket_manager: SocketManager) -> Self {
+    pub(crate) fn new(listener: Socket, socket_manager: Manager) -> Self {
         let reconnect_delay = socket_manager.reconnect_delay();
         Self {
             listener,

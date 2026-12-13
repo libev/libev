@@ -25,9 +25,14 @@ pub mod events;
 pub mod handle;
 pub mod hooks;
 pub mod requests;
+pub mod unix;
 pub mod utils;
 
 mod default_socket_manager_builder;
 pub use default_socket_manager_builder::DefaultSocketManagerBuilder;
+mod manager;
+pub use manager::Manager;
+mod manager_base;
+pub use manager_base::{ManagerBase, ManagerType};
 mod socket_manager;
 pub use socket_manager::SocketManager;
