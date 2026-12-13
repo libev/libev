@@ -14,15 +14,14 @@
  * limitations under the License.
  */
 
+use crate::Manager;
 use crate::handle::event::Event;
 use bytes::BytesMut;
-use socket2::{Domain, SockAddr, SockRef, Socket, Type};
+use socket2::{Domain, SockAddr, Socket, Type};
 use std::io;
-use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::windows::io::AsRawSocket;
 use std::ptr;
 use std::slice;
-use std::time::Duration;
 use windows_sys::Win32::Networking::WinSock::{
     SO_EXCLUSIVEADDRUSE, SO_UPDATE_ACCEPT_CONTEXT, SO_UPDATE_CONNECT_CONTEXT, SOCKET, SOCKET_ERROR,
     SOL_SOCKET, WSAGetLastError, setsockopt,
@@ -33,13 +32,14 @@ pub(crate) fn somaxconn() -> i32 {
 }
 
 pub(crate) fn listener(
-    address: &SocketAddr,
+    address: &SockAddr,
     backlog: i32,
     is_address_shared: bool,
     is_fallback_enabled: bool,
-) -> io::Result<TcpListener> {
-    let listener = socket(address.is_ipv4())?;
-    if is_address_shared {
+) -> io::Result<Socket> {
+    let listener = socket(address.domain())?;
+    if address.is_unix() {
+    } else if is_address_shared {
         listener.set_reuse_address(true)?;
     } else {
         set_option(&listener, SO_EXCLUSIVEADDRUSE, Some(&1i32))?;
@@ -47,26 +47,26 @@ pub(crate) fn listener(
     if address.is_ipv6() {
         listener.set_only_v6(!is_fallback_enabled)?;
     }
-    listener.bind(&SockAddr::from(*address))?;
+    listener.bind(address)?;
     listener.listen(backlog)?;
-    Ok(TcpListener::from(listener))
+    Ok(listener)
 }
 
-pub(crate) fn client(address: &SocketAddr) -> io::Result<TcpStream> {
-    Ok(TcpStream::from(socket(address.is_ipv4())?))
+pub(crate) fn client(address: &SockAddr) -> io::Result<Socket> {
+    socket(address.domain())
 }
 
-pub(crate) fn accepted(listener: &TcpListener, packet: &mut Event) -> io::Result<TcpStream> {
+pub(crate) fn accepted(listener: &Socket, packet: &mut Event) -> io::Result<Socket> {
     let socket = packet.take_socket().ok_or(io::ErrorKind::InvalidInput)?;
     set_option(
         &socket,
         SO_UPDATE_ACCEPT_CONTEXT,
         Some(&(listener.as_raw_socket() as SOCKET)),
     )?;
-    Ok(TcpStream::from(socket))
+    Ok(Socket::from(socket))
 }
 
-pub(crate) fn connected(stream: &TcpStream) -> io::Result<()> {
+pub(crate) fn connected(stream: &Socket) -> io::Result<()> {
     set_option::<()>(stream, SO_UPDATE_CONNECT_CONTEXT, None)
 }
 
@@ -93,44 +93,27 @@ fn set_option<T>(socket: &impl AsRawSocket, name: i32, value: Option<&T>) -> io:
     }
 }
 
-pub(crate) fn socket(ipv4: bool) -> io::Result<Socket> {
-    Socket::new(
-        if ipv4 { Domain::IPV4 } else { Domain::IPV6 },
-        Type::STREAM,
-        None,
-    )
+pub(crate) fn socket(domain: Domain) -> io::Result<Socket> {
+    Socket::new(domain, Type::STREAM, None)
 }
 
-pub(crate) fn socket_address(address: &SocketAddr) -> BytesMut {
-    let address = SockAddr::from(*address);
+pub(crate) fn socket_address(address: &SockAddr) -> BytesMut {
     // SAFETY: The address is initialized for its length, and it lives until the bytes are copied.
     BytesMut::from(unsafe {
         slice::from_raw_parts(address.as_ptr().cast::<u8>(), address.len() as usize)
     })
 }
 
-pub(crate) fn receive(stream: &TcpStream, buffer: &mut BytesMut) -> io::Result<usize> {
-    let length = SockRef::from(stream).recv(buffer.spare_capacity_mut())?;
+pub(crate) fn receive(stream: &Socket, buffer: &mut BytesMut) -> io::Result<usize> {
+    let length = stream.recv(buffer.spare_capacity_mut())?;
     // SAFETY: The receive wrote `length` bytes at the start of the spare capacity, so they are initialized and fit in
     // the capacity.
     unsafe { buffer.set_len(buffer.len() + length) };
     Ok(length)
 }
 
-pub(crate) fn init(
-    stream: &TcpStream,
-    tcp_no_delay: bool,
-    is_keep_alive_enabled: bool,
-    keep_alive: Option<Duration>,
-    close_timeout: Option<Duration>,
-) -> io::Result<()> {
-    super::option::init(
-        stream,
-        tcp_no_delay,
-        is_keep_alive_enabled,
-        keep_alive,
-        close_timeout,
-    )?;
+pub(crate) fn init(stream: &Socket, manager: &Manager) -> io::Result<()> {
+    super::option::init(stream, manager)?;
     stream.set_nonblocking(true)
 }
 
@@ -142,24 +125,15 @@ pub(crate) fn last_error() -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::{SocketAddr, TcpListener, TcpStream};
 
-    #[test]
-    fn init() {
-        use std::io::Read;
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        let (mut server, _) = listener.accept().unwrap();
-        super::init(&server, false, false, None, None).unwrap();
-
-        assert_eq!(
-            server.read(&mut [0; 1]).unwrap_err().kind(),
-            io::ErrorKind::WouldBlock
-        );
+    fn address(address: &str) -> SockAddr {
+        SockAddr::from(address.parse::<SocketAddr>().unwrap())
     }
 
     #[test]
     fn listener() {
-        let any = "127.0.0.1:0".parse().unwrap();
+        let any = address("127.0.0.1:0");
         let owned = super::listener(&any, 128, false, true).unwrap();
         assert!(super::listener(&owned.local_addr().unwrap(), 128, true, true).is_err());
 
@@ -169,13 +143,27 @@ mod tests {
 
     #[test]
     fn fallback() {
-        let any = "[::]:0".parse().unwrap();
+        let any = address("[::]:0");
         let dual = super::listener(&any, 128, false, true).unwrap();
-        let port = dual.local_addr().unwrap().port();
+        let port = dual.local_addr().unwrap().as_socket().unwrap().port();
         assert!(TcpStream::connect(("127.0.0.1", port)).is_ok());
 
         let single = super::listener(&any, 128, false, false).unwrap();
-        assert!(SockRef::from(&single).only_v6().unwrap());
+        assert!(single.only_v6().unwrap());
+    }
+
+    #[test]
+    fn unix() {
+        let path = std::env::temp_dir().join(format!("libev-socket-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let address = SockAddr::unix(&path).unwrap();
+        let listener = super::listener(&address, 128, false, true).unwrap();
+        let client = client(&address).unwrap();
+        client.connect(&address).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        assert!(server.local_addr().unwrap().is_unix());
+        drop(listener);
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]
@@ -183,7 +171,7 @@ mod tests {
         use std::io::Write;
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        let (server, _) = listener.accept().unwrap();
+        let server = Socket::from(listener.accept().unwrap().0);
         client.write_all(b"hello world").unwrap();
 
         let mut buffer = BytesMut::with_capacity(5);

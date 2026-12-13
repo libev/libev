@@ -83,8 +83,9 @@ mod tests {
     use crate::hooks::{EventListener, ListenerAdapter};
     use crate::utils::concurrent::{CompletableFuture, Outcome, ScheduledThreadPoolExecutor};
     use bytes::BytesMut;
-    use std::net::{TcpListener, TcpStream};
-    use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+    use socket2::SockAddr;
+    use std::net::{SocketAddr, TcpListener, TcpStream};
+    use std::os::fd::{AsFd, BorrowedFd};
     use std::sync::Arc;
     use std::sync::mpsc::{self, Sender};
     use std::thread;
@@ -174,8 +175,9 @@ mod tests {
             .set_max_reconnect_delay(Duration::from_millis(100))
             .build()
             .unwrap();
-        let socket = socket::client(&"127.0.0.1:0".parse().unwrap()).unwrap();
-        let unbound = TcpListener::from(OwnedFd::from(socket));
+        let socket_manager = crate::Manager::Socket(socket_manager);
+        let address = SockAddr::from("127.0.0.1:0".parse::<SocketAddr>().unwrap());
+        let unbound = socket::client(&address).unwrap();
         let mut manager = manager();
         manager
             .register(Box::new(ServerSocketChannel::new(unbound, socket_manager)))
@@ -200,13 +202,14 @@ mod tests {
             .set_connect_timeout(Duration::from_millis(50))
             .build()
             .unwrap();
+        let socket_manager = crate::Manager::Socket(socket_manager);
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
+        let address = SockAddr::from(listener.local_addr().unwrap());
         let mut manager = manager();
         let connection = CompletableFuture::new();
         let channel = SocketChannel::connect(
             socket::client(&address).unwrap(),
-            address,
+            address.clone(),
             socket_manager,
             connection.clone(),
         );

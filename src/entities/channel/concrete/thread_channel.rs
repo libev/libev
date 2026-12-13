@@ -135,8 +135,8 @@ impl<N: 'static, P: Send + 'static> ThreadChannel<N, P> {
     /// Returns [`NotConnected`] if the channel has been closed, [`BrokenPipe`] if the thread of the channel has been
     /// shut down and [`Deadlock`] if called on the thread of the channel.
     ///
-    /// [`large_threshold`]: crate::SocketManager::large_threshold
-    /// [`threshold`]: crate::SocketManager::threshold
+    /// [`large_threshold`]: crate::ManagerBase::large_threshold
+    /// [`threshold`]: crate::ManagerBase::threshold
     /// [`NotConnected`]: io::ErrorKind::NotConnected
     /// [`BrokenPipe`]: io::ErrorKind::BrokenPipe
     /// [`Deadlock`]: io::ErrorKind::Deadlock

@@ -23,9 +23,8 @@ use crate::utils::buffer;
 use crate::utils::concurrent::{DISPATCH, SHUTDOWN, ScheduledExecutorService};
 use io_uring::{cqueue, opcode, squeue, types};
 use rustix::net::SocketFlags;
-use socket2::SockAddr;
+use socket2::{SockAddr, Socket};
 use std::io::{self, IoSlice};
-use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::fd::AsRawFd;
 use std::ptr;
 use std::slice;
@@ -234,7 +233,7 @@ impl ScheduledExecutorService {
         Ok(())
     }
 
-    pub(crate) fn accept(&mut self, listener: &TcpListener) -> io::Result<()> {
+    pub(crate) fn accept(&mut self, listener: &Socket) -> io::Result<()> {
         let port = ring(&self.port)?;
         let accept = opcode::Accept::new(
             types::Fd(listener.as_raw_fd()),
@@ -251,9 +250,9 @@ impl ScheduledExecutorService {
         Ok(())
     }
 
-    pub(crate) fn connect(&mut self, stream: &TcpStream, address: &SocketAddr) -> io::Result<()> {
+    pub(crate) fn connect(&mut self, stream: &Socket, address: &SockAddr) -> io::Result<()> {
         let port = ring(&self.port)?;
-        let address = Box::new(SockAddr::from(*address));
+        let address = Box::new(address.clone());
         let connect = opcode::Connect::new(
             types::Fd(stream.as_raw_fd()),
             address.as_ptr().cast(),
@@ -294,6 +293,7 @@ mod tests {
     use crate::handle::SocketHandler;
     use std::any::Any;
     use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
     use std::os::fd::{AsFd, BorrowedFd, FromRawFd};
     use std::sync::Arc;
     use std::sync::mpsc::{self, Sender};
@@ -310,7 +310,9 @@ mod tests {
         }
 
         fn on_registered(&mut self, manager: &mut ScheduledExecutorService) -> io::Result<bool> {
-            manager.accept(&self.listener).map(|_| true)
+            manager
+                .accept(&socket2::SockRef::from(&self.listener))
+                .map(|_| true)
         }
 
         fn handle(
@@ -324,7 +326,9 @@ mod tests {
             // SAFETY: The result of a successful accept is a new descriptor, which nothing else owns.
             let stream = unsafe { TcpStream::from_raw_fd(packet.result()) };
             manager.register(Box::new(EchoChannel { stream }))?;
-            manager.accept(&self.listener).map(|_| true)
+            manager
+                .accept(&socket2::SockRef::from(&self.listener))
+                .map(|_| true)
         }
 
         fn close(&mut self, manager: &mut ScheduledExecutorService) {

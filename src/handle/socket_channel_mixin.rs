@@ -14,22 +14,23 @@
  * limitations under the License.
  */
 
-use crate::SocketManager;
 use crate::entities::channel::mixin::middleman::BufferedChannelMixin;
 use crate::handle::SocketHandler;
 use crate::handle::{BorrowedSocket, Completion, ConnectFuture, as_socket, socket};
 use crate::utils::concurrent::{CompletableFuture, ScheduledExecutorService};
+use crate::{Manager, ManagerBase};
 use bytes::BytesMut;
 use log::debug;
+use socket2::{SockAddr, Socket};
 use std::io;
-use std::net::{Shutdown, SocketAddr, TcpStream};
+use std::net::Shutdown;
 use std::rc::Rc;
 use std::time::Duration;
 
 pub(crate) struct SocketChannelState {
-    pub(crate) socket: TcpStream,
+    pub(crate) socket: Socket,
     pub(crate) channel: Rc<BufferedChannelMixin>,
-    pub(crate) socket_address: Option<SocketAddr>,
+    pub(crate) socket_address: Option<SockAddr>,
     pub(crate) sending: Option<usize>,
     pub(crate) receiving: bool,
     pub(crate) closing: bool,
@@ -38,13 +39,19 @@ pub(crate) struct SocketChannelState {
 
 impl SocketChannelState {
     pub(crate) fn new(
-        socket: TcpStream,
-        socket_address: Option<SocketAddr>,
-        socket_manager: SocketManager,
+        socket: Socket,
+        socket_address: Option<SockAddr>,
+        socket_manager: Manager,
     ) -> Self {
         // A connection that is accepted has its peer already, a connection that is asked for has the address it is
         // connecting to
-        let remote_address = socket_address.or_else(|| socket.peer_addr().ok());
+        let remote_address = match &socket_address {
+            Some(address) => address.as_socket(),
+            None => socket
+                .peer_addr()
+                .ok()
+                .and_then(|address| address.as_socket()),
+        };
         Self {
             socket,
             channel: Rc::new(BufferedChannelMixin::new(socket_manager, remote_address)),
@@ -58,9 +65,9 @@ impl SocketChannelState {
 
     /// The state of a channel that connects to the address, and completes the `connection` once it has or has not.
     pub(crate) fn connecting(
-        socket: TcpStream,
-        address: SocketAddr,
-        socket_manager: SocketManager,
+        socket: Socket,
+        address: SockAddr,
+        socket_manager: Manager,
         connection: CompletableFuture<()>,
     ) -> Self {
         let mut state = Self::new(socket, Some(address), socket_manager);
@@ -114,15 +121,12 @@ pub(crate) trait SocketChannelMixin: Sized {
 
     fn ready(&mut self, manager: &mut ScheduledExecutorService) -> io::Result<bool> {
         let state = self.state();
-        let socket_manager = state.channel.socket_manager();
-        socket::init(
-            &state.socket,
-            socket_manager.tcp_no_delay(),
-            socket_manager.is_keep_alive_enabled(),
-            socket_manager.keep_alive(),
-            socket_manager.close_timeout(),
-        )?;
-        state.channel.ready(manager, state.socket.local_addr().ok());
+        socket::init(&state.socket, state.channel.socket_manager())?;
+        let local_address = state.socket.local_addr().ok();
+        state.channel.ready(
+            manager,
+            local_address.and_then(|address| address.as_socket()),
+        );
         SocketHandler::execute(self, manager)
     }
 
@@ -166,10 +170,16 @@ impl<T: SocketChannelMixin> SocketHandler for T {
     fn on_registered(&mut self, manager: &mut ScheduledExecutorService) -> io::Result<bool> {
         self.do_register()?;
         let state = self.state();
-        match state.socket_address {
+        match &state.socket_address {
             Some(address) => {
-                manager.connect(&state.socket, &address)?;
-                manager.setup_keep_alive(state.channel.socket_manager().connect_timeout());
+                // A connection that is refused right away, for example to a path that nothing is bound to, is reported
+                // to the future of the connection like one that is refused later
+                if let Err(error) = manager.connect(&state.socket, address) {
+                    self.state_mut().connect_failed(&error);
+                    return Ok(false);
+                }
+                let timeout = self.state().channel.socket_manager().connect_timeout();
+                manager.setup_keep_alive(timeout);
                 Ok(true)
             }
             None => self.ready(manager),

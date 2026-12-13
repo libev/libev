@@ -14,7 +14,6 @@
  * limitations under the License.
  */
 
-use crate::SocketManager;
 use crate::entities::Snowflake;
 use crate::entities::channel::concrete::ThreadChannel;
 use crate::entities::channel::mixin::ChannelMixin;
@@ -25,6 +24,7 @@ use crate::events::message::MessageReceivedEvent;
 use crate::utils::Buffer;
 use crate::utils::concurrent::ScheduledExecutorService;
 use crate::utils::{EventManagerProxy, EventQueue, Payload};
+use crate::{Manager, ManagerBase};
 use bytes::BytesMut;
 use std::any::Any;
 use std::cell::{Cell, RefCell};
@@ -34,7 +34,7 @@ use std::time::Instant;
 
 /// The state shared by the platform specific socket channels, such as the queue of pending messages.
 pub struct BufferedChannelMixin {
-    socket_manager: SocketManager,
+    socket_manager: Manager,
     buffer: Rc<RefCell<Buffer>>,
     thread_channel: ThreadChannel<BytesMut, BytesMut>,
     events: Rc<EventQueue<BytesMut>>,
@@ -46,7 +46,7 @@ pub struct BufferedChannelMixin {
 }
 
 impl BufferedChannelMixin {
-    pub(crate) fn new(socket_manager: SocketManager, remote_address: Option<SocketAddr>) -> Self {
+    pub(crate) fn new(socket_manager: Manager, remote_address: Option<SocketAddr>) -> Self {
         let buffer = Rc::default();
         let thread_channel = ScheduledExecutorService::thread_channel();
         if let Some(address) = remote_address {
@@ -67,7 +67,7 @@ impl BufferedChannelMixin {
         }
     }
 
-    pub(crate) fn socket_manager(&self) -> &SocketManager {
+    pub(crate) fn socket_manager(&self) -> &Manager {
         &self.socket_manager
     }
 

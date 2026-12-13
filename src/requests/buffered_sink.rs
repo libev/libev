@@ -14,13 +14,13 @@
  * limitations under the License.
  */
 
-use crate::SocketManager;
 use crate::entities::channel::concrete::ThreadChannel;
 use crate::entities::channel::middleman::BufferedChannel;
 use crate::requests::{Command, Parent, Requester};
 use crate::utils::Buffer;
 use crate::utils::cache::ChannelCacheView;
 use crate::utils::{EventManager, EventQueue};
+use crate::{Manager, ManagerBase};
 use bytes::BytesMut;
 use std::any::Any;
 use std::cell::RefCell;
@@ -28,7 +28,7 @@ use std::io;
 use std::rc::Rc;
 
 pub struct BufferedSink {
-    socket_manager: SocketManager,
+    socket_manager: Manager,
     buffer: Rc<RefCell<Buffer>>,
     thread_channel: ThreadChannel<BytesMut, BytesMut>,
     events: Rc<EventQueue<BytesMut>>,
@@ -37,7 +37,7 @@ pub struct BufferedSink {
 
 impl BufferedSink {
     pub(crate) fn new(
-        socket_manager: &SocketManager,
+        socket_manager: &Manager,
         buffer: &Rc<RefCell<Buffer>>,
         thread_channel: &ThreadChannel<BytesMut, BytesMut>,
         events: &Rc<EventQueue<BytesMut>>,
@@ -58,7 +58,7 @@ impl BufferedSink {
 
 /// Writes the messages of the first listener to the socket. The socket ignores the events.
 struct SocketSink {
-    socket_manager: SocketManager,
+    socket_manager: Manager,
     buffer: Rc<RefCell<Buffer>>,
 }
 

@@ -26,7 +26,7 @@ use crate::requests::{Command, Parent, send};
 use crate::utils::Buffer;
 use crate::utils::concurrent::{Dispatcher, ScheduledThreadPoolExecutor, block_on};
 use crate::utils::{EventManager, EventQueue, Payload};
-use crate::{DefaultSocketManagerBuilder, SocketManager};
+use crate::{DefaultSocketManagerBuilder, Manager, ManagerBase};
 use bytes::BytesMut;
 use std::cell::RefCell;
 use std::io;
@@ -44,7 +44,7 @@ use std::sync::{Arc, OnceLock};
 /// The listeners are run until they have nothing left to do, so a listener that waits for something else than its
 /// channel blocks the current thread.
 pub struct DetachedChannel<P: EventManager> {
-    socket_manager: SocketManager,
+    socket_manager: Manager,
     buffer: Rc<RefCell<Buffer>>,
     thread_channel: ThreadChannel<BytesMut, BytesMut>,
     events: Rc<EventQueue<BytesMut>>,
@@ -62,13 +62,13 @@ impl<P: EventManager> DetachedChannel<P> {
     ///
     /// # Errors
     ///
-    /// Returns an error if the [`SocketManager`] could not be built, or the error of a listener.
+    /// Returns an error if the [`SocketManager`](crate::SocketManager) could not be built, or the error of a listener.
     pub fn new(mut builder: DefaultSocketManagerBuilder<P>) -> io::Result<Self> {
         if builder.socket_pool.is_none() {
             builder.socket_pool = Some(socket_pool()?);
         }
         let factory = Arc::clone(&builder.factory);
-        let socket_manager = builder.build()?;
+        let socket_manager = Manager::Socket(builder.build()?);
         let port = Arc::new(CompletionService::new_factory()(1)?);
         let thread_channel = ThreadChannel::new(0, 0, Arc::new(Dispatcher::new(&port).0));
         let buffer = Rc::default();
@@ -90,8 +90,8 @@ impl<P: EventManager> DetachedChannel<P> {
         Ok(channel)
     }
 
-    /// Returns the [`SocketManager`] instance of this channel.
-    pub fn socket_manager(&self) -> &SocketManager {
+    /// Returns the [`Manager`] instance of this channel.
+    pub fn manager(&self) -> &Manager {
         &self.socket_manager
     }
 

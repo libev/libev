@@ -14,30 +14,48 @@
  * limitations under the License.
  */
 
-use socket2::{SockRef, TcpKeepalive};
+use crate::{Manager, ManagerBase};
+use socket2::{SockRef, Socket, TcpKeepalive};
 use std::io;
-use std::net::TcpStream;
 use std::time::Duration;
 
-pub(crate) fn init(
-    stream: &TcpStream,
+pub(crate) fn init(stream: &Socket, manager: &Manager) -> io::Result<()> {
+    match manager {
+        Manager::Socket(manager) => set_options(
+            SockRef::from(stream),
+            manager.tcp_no_delay(),
+            manager.is_keep_alive_enabled(),
+            manager.keep_alive(),
+            manager.close_timeout(),
+        ),
+        Manager::Unix(manager) => set_options(
+            SockRef::from(stream),
+            false,
+            false,
+            None,
+            manager.close_timeout(),
+        ),
+    }
+}
+
+pub(crate) fn set_options(
+    socket: SockRef<'_>,
     tcp_no_delay: bool,
     is_keep_alive_enabled: bool,
     keep_alive: Option<Duration>,
     close_timeout: Option<Duration>,
 ) -> io::Result<()> {
     if tcp_no_delay {
-        stream.set_nodelay(true)?;
+        socket.set_tcp_nodelay(true)?;
     }
     if is_keep_alive_enabled {
-        let socket = SockRef::from(stream);
         match keep_alive {
             Some(time) => socket.set_tcp_keepalive(&TcpKeepalive::new().with_time(time))?,
             None => socket.set_keepalive(true)?,
         }
     }
     if close_timeout.is_some() {
-        SockRef::from(stream).set_linger(close_timeout)?;
+        socket.set_linger(close_timeout)?;
     }
     Ok(())
 }
@@ -45,7 +63,7 @@ pub(crate) fn init(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::TcpListener;
+    use std::net::{TcpListener, TcpStream};
 
     fn accepted() -> (TcpStream, TcpStream) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -57,8 +75,8 @@ mod tests {
     #[test]
     fn init() {
         let (_client, server) = accepted();
-        super::init(
-            &server,
+        set_options(
+            SockRef::from(&server),
             true,
             true,
             Some(Duration::from_secs(60)),
@@ -77,10 +95,17 @@ mod tests {
     #[test]
     fn keep_alive() {
         let (_client, server) = accepted();
-        super::init(&server, false, false, Some(Duration::from_secs(60)), None).unwrap();
+        set_options(
+            SockRef::from(&server),
+            false,
+            false,
+            Some(Duration::from_secs(60)),
+            None,
+        )
+        .unwrap();
         assert!(!SockRef::from(&server).keepalive().unwrap());
 
-        super::init(&server, false, true, None, None).unwrap();
+        set_options(SockRef::from(&server), false, true, None, None).unwrap();
         assert!(SockRef::from(&server).keepalive().unwrap());
     }
 }

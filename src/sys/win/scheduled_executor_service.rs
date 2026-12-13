@@ -20,10 +20,10 @@ use crate::handle::{Completion, CompletionService, Request};
 use crate::utils::concurrent::{SHUTDOWN, ScheduledExecutorService};
 use log::error;
 use rustc_hash::FxHashMap;
-use socket2::{SockAddr, SockRef};
+use socket2::{SockAddr, Socket};
 use std::io;
 use std::mem;
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::windows::io::AsRawSocket;
 use std::ptr;
 use std::sync::OnceLock;
@@ -129,8 +129,8 @@ impl ScheduledExecutorService {
         })
     }
 
-    pub(crate) fn accept(&mut self, listener: &TcpListener) -> io::Result<()> {
-        let socket = socket(listener.local_addr()?.is_ipv4())?;
+    pub(crate) fn accept(&mut self, listener: &Socket) -> io::Result<()> {
+        let socket = socket(listener.local_addr()?.domain())?;
         let raw = socket.as_raw_socket() as SOCKET;
         let mut packet = Event::new(2 * ADDRESS_LENGTH);
         packet.set_socket(socket.into());
@@ -154,14 +154,16 @@ impl ScheduledExecutorService {
         })
     }
 
-    pub(crate) fn connect(&mut self, stream: &TcpStream, address: &SocketAddr) -> io::Result<()> {
+    pub(crate) fn connect(&mut self, stream: &Socket, address: &SockAddr) -> io::Result<()> {
         let socket = stream.as_raw_socket() as SOCKET;
-        let local = if address.is_ipv4() {
-            SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), 0)
+        let local = if address.is_unix() {
+            SockAddr::unix("")?
+        } else if address.is_ipv4() {
+            SockAddr::from(SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), 0))
         } else {
-            SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), 0)
+            SockAddr::from(SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), 0))
         };
-        SockRef::from(stream).bind(&SockAddr::from(local))?;
+        stream.bind(&local)?;
         let function = connect_ex(socket)?.ok_or(io::ErrorKind::Unsupported)?;
 
         self.submit(
@@ -304,8 +306,9 @@ mod tests {
     use crate::hooks::{EventListener, ListenerAdapter};
     use crate::utils::concurrent::ScheduledExecutorService;
     use crate::utils::concurrent::{CompletableFuture, Outcome, ScheduledThreadPoolExecutor};
-    use crate::{DefaultSocketManagerBuilder, SocketManager};
+    use crate::{DefaultSocketManagerBuilder, Manager};
     use bytes::BytesMut;
+    use socket2::{SockAddr, Socket};
     use std::io::{self, Read, Write};
     use std::mem;
     use std::net::{TcpListener, TcpStream};
@@ -353,15 +356,17 @@ mod tests {
         ScheduledExecutorService::new(port, dispatcher, 64)
     }
 
-    fn socket_manager<F>(configure: F) -> SocketManager
+    fn socket_manager<F>(configure: F) -> Manager
     where
         F: FnOnce(DefaultSocketManagerBuilder) -> DefaultSocketManagerBuilder,
     {
-        configure(DefaultSocketManagerBuilder::new())
-            .set_socket_pool(ScheduledThreadPoolExecutor::new(1, 64).unwrap())
-            .add_event_listener(GenericEventAdapter)
-            .build()
-            .unwrap()
+        Manager::Socket(
+            configure(DefaultSocketManagerBuilder::new())
+                .set_socket_pool(ScheduledThreadPoolExecutor::new(1, 64).unwrap())
+                .add_event_listener(GenericEventAdapter)
+                .build()
+                .unwrap(),
+        )
     }
 
     fn connect_node(port: &CompletionService) -> (TcpStream, TcpStream) {
@@ -457,21 +462,25 @@ mod tests {
     #[test]
     fn accept() {
         let mut manager = manager();
-        let listener = listener();
+        let listener = Socket::from(listener());
         manager.port.register(&listener, 2).unwrap();
 
         manager.accept(&listener).unwrap();
-        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let address = listener.local_addr().unwrap().as_socket().unwrap();
+        let client = TcpStream::connect(address).unwrap();
 
         let server = socket::accepted(&listener, &mut on_success(&mut manager).unwrap()).unwrap();
-        assert_eq!(server.peer_addr().unwrap(), client.local_addr().unwrap());
+        assert_eq!(
+            server.peer_addr().unwrap().as_socket(),
+            Some(client.local_addr().unwrap())
+        );
     }
 
     #[test]
     fn connect() {
         let mut manager = manager();
         let listener = listener();
-        let address = listener.local_addr().unwrap();
+        let address = SockAddr::from(listener.local_addr().unwrap());
         let client = socket::client(&address).unwrap();
         manager.port.register(&client, 2).unwrap();
 
@@ -481,7 +490,49 @@ mod tests {
         assert_eq!(on_success(&mut manager).unwrap().opcode(), Event::CONNECT);
         socket::connected(&client).unwrap();
         assert_eq!(client.peer_addr().unwrap(), address);
-        assert_eq!(server.peer_addr().unwrap(), client.local_addr().unwrap());
+        assert_eq!(
+            Some(server.peer_addr().unwrap()),
+            client.local_addr().unwrap().as_socket()
+        );
+    }
+
+    #[test]
+    fn unix() {
+        let path = std::env::temp_dir().join(format!("libev-executor-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let address = SockAddr::unix(&path).unwrap();
+        let mut manager = manager();
+        let listener = socket::listener(&address, 128, false, true).unwrap();
+        manager.port.register(&listener, 2).unwrap();
+        manager.accept(&listener).unwrap();
+        let client = socket::client(&address).unwrap();
+        manager.port.register(&client, 2).unwrap();
+        manager.connect(&client, &address).unwrap();
+
+        let mut opcodes = Vec::new();
+        while opcodes.len() < 2 {
+            // SAFETY: An all-zero `OVERLAPPED_ENTRY` is valid, it only has integers and pointers.
+            let mut entries: [OVERLAPPED_ENTRY; 4] = unsafe { mem::zeroed() };
+            let total = manager.port.poll(&mut entries, 1000).unwrap();
+            for entry in &entries[..total] {
+                let request = manager
+                    .array
+                    .requests
+                    .remove(&(entry.lpOverlapped as usize))
+                    .unwrap();
+                let length = entry.dwNumberOfBytesTransferred as usize;
+                let mut packet = Event::from_completion(Completion::new(request, length)).unwrap();
+                if packet.opcode() == Event::ACCEPT {
+                    socket::accepted(&listener, &mut packet).unwrap();
+                }
+                opcodes.push(packet.opcode());
+            }
+        }
+        opcodes.sort();
+        assert_eq!(opcodes, [Event::CONNECT, Event::ACCEPT]);
+        socket::connected(&client).unwrap();
+        drop(listener);
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]
@@ -504,7 +555,7 @@ mod tests {
             )
         };
         // SAFETY: The socket was just created by the call above, and nothing else owns it.
-        let unbound = unsafe { TcpListener::from_raw_socket(socket as RawSocket) };
+        let unbound = unsafe { Socket::from_raw_socket(socket as RawSocket) };
         let mut manager = manager();
         manager
             .register(Box::new(ServerSocketChannel::new(unbound, socket_manager)))
@@ -523,12 +574,12 @@ mod tests {
     fn connect_timeout() {
         let socket_manager =
             socket_manager(|builder| builder.set_connect_timeout(Duration::from_millis(50)));
-        let address = listener().local_addr().unwrap();
+        let address = SockAddr::from(listener().local_addr().unwrap());
         let mut manager = manager();
         let connection = CompletableFuture::new();
         let channel = SocketChannel::connect(
             socket::client(&address).unwrap(),
-            address,
+            address.clone(),
             socket_manager,
             connection.clone(),
         );

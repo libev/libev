@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-use crate::SocketManager;
+use crate::Manager;
 use crate::entities::channel::concrete::ThreadChannel;
 use crate::entities::channel::middleman::BufferedChannel;
 use crate::events::Sealed;
@@ -45,7 +45,7 @@ impl<P: EventManager, L, O: Any + Send, E: ?Sized> InterfacedEventManager<P, L, 
     pub(crate) fn new(
         lower: P,
         listener: L,
-        socket_manager: &SocketManager,
+        socket_manager: &Manager,
         buffer: &Rc<RefCell<Buffer>>,
         thread_channel: &ThreadChannel<BytesMut, BytesMut>,
     ) -> Self {

@@ -14,32 +14,32 @@
  * limitations under the License.
  */
 
-use crate::SocketManager;
 use crate::handle::Completion;
 use crate::handle::SocketHandler;
 use crate::handle::event::Event;
 use crate::handle::socket;
 use crate::handle::{SocketChannelMixin, SocketChannelState};
 use crate::utils::concurrent::{CompletableFuture, ScheduledExecutorService};
+use crate::{Manager, ManagerBase};
 use bytes::BytesMut;
+use socket2::{SockAddr, Socket};
 use std::io;
-use std::net::{SocketAddr, TcpStream};
 
 pub struct SocketChannel {
     state: SocketChannelState,
 }
 
 impl SocketChannel {
-    pub(crate) fn new(socket: TcpStream, socket_manager: SocketManager) -> Self {
+    pub(crate) fn new(socket: Socket, socket_manager: Manager) -> Self {
         Self {
             state: SocketChannelState::new(socket, None, socket_manager),
         }
     }
 
     pub(crate) fn connect(
-        socket: TcpStream,
-        address: SocketAddr,
-        socket_manager: SocketManager,
+        socket: Socket,
+        address: SockAddr,
+        socket_manager: Manager,
         connection: CompletableFuture<()>,
     ) -> Self {
         Self {

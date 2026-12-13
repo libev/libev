@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-use crate::SocketManager;
+use crate::Manager;
 use crate::handle::SocketHandler;
 use crate::handle::event::Event;
 use crate::handle::{SocketChannelMixin, SocketChannelState};
@@ -22,7 +22,7 @@ use crate::utils::concurrent::{CompletableFuture, ScheduledExecutorService};
 use bytes::BytesMut;
 use io_uring::opcode;
 use rustix::io::Errno;
-use std::net::{SocketAddr, TcpStream};
+use socket2::{SockAddr, Socket};
 use std::{io, mem};
 
 pub struct SocketChannel {
@@ -31,7 +31,7 @@ pub struct SocketChannel {
 }
 
 impl SocketChannel {
-    pub(crate) fn new(socket: TcpStream, socket_manager: SocketManager) -> Self {
+    pub(crate) fn new(socket: Socket, socket_manager: Manager) -> Self {
         Self {
             state: SocketChannelState::new(socket, None, socket_manager),
             cancelling: false,
@@ -39,9 +39,9 @@ impl SocketChannel {
     }
 
     pub(crate) fn connect(
-        socket: TcpStream,
-        address: SocketAddr,
-        socket_manager: SocketManager,
+        socket: Socket,
+        address: SockAddr,
+        socket_manager: Manager,
         connection: CompletableFuture<()>,
     ) -> Self {
         Self {

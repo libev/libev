@@ -22,7 +22,8 @@ use libev::events::GenericEvent;
 use libev::hooks::{EventListener, ListenerAdapter};
 use libev::requests::sockactions::SocketAction;
 use libev::utils::concurrent::{self, CompletableFuture, ScheduledThreadPoolExecutor};
-use libev::{DefaultSocketManagerBuilder, SocketManager};
+use libev::unix::DefaultDirectManagerBuilder;
+use libev::{DefaultSocketManagerBuilder, ManagerBase, ManagerType, SocketManager};
 use socket2::{Domain, Socket, Type};
 use std::io::{self, Read, Write};
 use std::mem;
@@ -102,7 +103,7 @@ impl EventListener<BytesMut, BytesMut> for ShardManagerAdapter {}
 
 impl ListenerAdapter<BytesMut, BytesMut> for ShardManagerAdapter {
     async fn on_ready(&mut self, channel: &mut BufferedChannel<BytesMut, BytesMut>) -> io::Result<()> {
-        self.callback.send(channel.socket_manager().worker_pool().shard_count()).ok();
+        self.callback.send(channel.manager().worker_pool().shard_count()).ok();
         channel.close();
         Ok(())
     }
@@ -337,7 +338,7 @@ impl EventListener<BytesMut, BytesMut> for BufferUpdateHandler {}
 
 impl ListenerAdapter<BytesMut, BytesMut> for BufferUpdateHandler {
     async fn on_message_received(&mut self, channel: &mut BufferedChannel<BytesMut, BytesMut>, message: BytesMut) -> io::Result<()> {
-        let delay = channel.socket_manager().worker_pool().provide().delay(Duration::from_millis(50))?;
+        let delay = channel.manager().worker_pool().provide().delay(Duration::from_millis(50))?;
         delay.await;
         channel.send_message(message).await
     }
@@ -358,7 +359,7 @@ impl EventListener<BytesMut, BytesMut> for SessionDisconnectAdapter {}
 impl ListenerAdapter<BytesMut, BytesMut> for SessionDisconnectAdapter {
     async fn on_message_received(&mut self, channel: &mut BufferedChannel<BytesMut, BytesMut>, _message: BytesMut) -> io::Result<()> {
         self.callback.send("received").ok();
-        channel.socket_manager().worker_pool().provide().delay(self.delay)?.await;
+        channel.manager().worker_pool().provide().delay(self.delay)?.await;
         let closed = channel.send_message(BytesMut::from(&b"late"[..])).await.is_err();
         self.callback.send(if closed { "closed" } else { "open" }).ok();
         Ok(())
@@ -384,7 +385,7 @@ impl EventListener<BytesMut, BytesMut> for ErrorResponseAdapter {}
 
 impl ListenerAdapter<BytesMut, BytesMut> for ErrorResponseAdapter {
     async fn on_message_received(&mut self, channel: &mut BufferedChannel<BytesMut, BytesMut>, _message: BytesMut) -> io::Result<()> {
-        channel.socket_manager().worker_pool().provide().delay(Duration::from_millis(50))?.await;
+        channel.manager().worker_pool().provide().delay(Duration::from_millis(50))?.await;
         if self.panic {
             panic!();
         }
@@ -408,7 +409,7 @@ impl ListenerAdapter<BytesMut, BytesMut> for MessageCreateHandler {
     }
 
     async fn write(&mut self, channel: &mut BufferedChannel<BytesMut, BytesMut>, message: BytesMut) -> io::Result<()> {
-        channel.socket_manager().worker_pool().provide().delay(Duration::from_millis(50))?.await;
+        channel.manager().worker_pool().provide().delay(Duration::from_millis(50))?.await;
         channel.write(message)
     }
 }
@@ -518,7 +519,7 @@ impl ListenerAdapter<BytesMut, BytesMut> for SelfDeafenUpdateAdapter {
     async fn on_message_received(&mut self, channel: &mut BufferedChannel<BytesMut, BytesMut>, message: BytesMut) -> io::Result<()> {
         channel.set_self_deafened(true);
         channel.send_message(message).await?;
-        channel.socket_manager().worker_pool().provide().delay(Duration::from_millis(50))?.await;
+        channel.manager().worker_pool().provide().delay(Duration::from_millis(50))?.await;
         channel.set_self_deafened(false);
         Ok(())
     }
@@ -591,7 +592,7 @@ impl ListenerAdapter<BytesMut, BytesMut> for SessionResumeAdapter {
         if !self.paused && self.received.len() >= 128 * 1024 {
             self.paused = true;
             channel.set_self_deafened(true);
-            channel.socket_manager().worker_pool().provide().delay(Duration::from_millis(750))?.await;
+            channel.manager().worker_pool().provide().delay(Duration::from_millis(750))?.await;
             channel.set_self_deafened(false);
         }
         Ok(())
@@ -987,6 +988,68 @@ fn connect_completes() {
         .unwrap();
     manager.connect(address).unwrap().get().unwrap();
     assert_eq!(receiver.recv_timeout(Duration::from_secs(5)).unwrap(), b"ping");
+}
+
+fn unix_path(name: &str) -> std::path::PathBuf {
+    let path = std::env::temp_dir().join(format!("libev-{name}-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    path
+}
+
+#[test]
+fn unix() {
+    let path = unix_path("unix");
+    let server = DefaultDirectManagerBuilder::new()
+        .set_socket_pool(shard_manager(1))
+        .set_close_timeout(Duration::from_secs(5))
+        .add_event_listener(BufferForwardHandler)
+        .build()
+        .unwrap();
+    server.bind(&path).unwrap();
+    assert_eq!(server.manager_type(), ManagerType::Unix);
+
+    let (sender, receiver) = mpsc::channel();
+    let manager = DefaultDirectManagerBuilder::new()
+        .set_socket_pool(shard_manager(1))
+        .add_event_listener_provider(move || TestHandler {
+            callback: sender.clone(),
+        })
+        .build()
+        .unwrap();
+    for _ in 0..3 {
+        manager.connect(&path).unwrap().get().unwrap();
+    }
+
+    for _ in 0..3 {
+        assert_eq!(
+            receiver.recv_timeout(Duration::from_secs(5)).unwrap(),
+            b"ping"
+        );
+    }
+    assert!(server.bind(&path).is_err());
+    server.shutdown();
+    std::fs::remove_file(&path).unwrap();
+}
+
+#[test]
+fn unix_connect_fails_when_refused() {
+    let path = unix_path("refused");
+    let manager = DefaultDirectManagerBuilder::new()
+        .set_socket_pool(shard_manager(1))
+        .add_event_listener(BufferForwardHandler)
+        .build()
+        .unwrap();
+    let error = match manager.connect(&path) {
+        Ok(connection) => connection.get().unwrap_err(),
+        Err(error) => error,
+    };
+    assert!(
+        matches!(
+            error.kind(),
+            io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+        ),
+        "{error:?}"
+    );
 }
 
 #[test]
@@ -2750,7 +2813,7 @@ impl EventListener<BytesMut, BytesMut> for ChannelCountAdapter {}
 
 impl ListenerAdapter<BytesMut, BytesMut> for ChannelCountAdapter {
     async fn on_ready(&mut self, channel: &mut BufferedChannel<BytesMut, BytesMut>) -> io::Result<()> {
-        self.callback.send(channel.socket_manager().socket_pool().provide().channel_count()).ok();
+        self.callback.send(channel.manager().socket_pool().provide().channel_count()).ok();
         channel.close();
         Ok(())
     }
@@ -2761,7 +2824,7 @@ impl ListenerAdapter<BytesMut, BytesMut> for ChannelCountAdapter {
     }
 
     async fn on_channel_disconnect(&mut self, channel: &mut BufferedChannel<BytesMut, BytesMut>) -> io::Result<()> {
-        self.callback.send(channel.socket_manager().socket_pool().provide().channel_count()).ok();
+        self.callback.send(channel.manager().socket_pool().provide().channel_count()).ok();
         Ok(())
     }
 
