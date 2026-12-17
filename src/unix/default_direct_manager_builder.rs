@@ -105,7 +105,12 @@ impl<P: EventManager> DefaultDirectManagerBuilder<P> {
     /// With IOCP and io_uring this is instead the number of pending accept operations.
     ///
     /// Default: `32`
+    ///
+    /// # Panics
+    ///
+    /// Panics if `concurrency` is zero.
     pub fn set_concurrency(mut self, concurrency: usize) -> Self {
+        assert!(concurrency > 0, "Concurrency may not be zero");
         self.concurrency = concurrency;
         self
     }
@@ -179,7 +184,12 @@ impl<P: EventManager> DefaultDirectManagerBuilder<P> {
     /// Not used with io_uring.
     ///
     /// Default: `16`
+    ///
+    /// # Panics
+    ///
+    /// Panics if `chunk_limit` is zero.
     pub fn set_chunk_limit(mut self, chunk_limit: usize) -> Self {
+        assert!(chunk_limit > 0, "Chunk limit may not be zero");
         self.chunk_limit = chunk_limit;
         self
     }
@@ -409,5 +419,22 @@ impl<P: EventManager> DefaultDirectManagerBuilder<P> {
             socket_config,
             provider,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[should_panic(expected = "Concurrency may not be zero")]
+    fn concurrency() {
+        let _ = DefaultDirectManagerBuilder::new().set_concurrency(0);
+    }
+
+    #[test]
+    #[should_panic(expected = "Chunk limit may not be zero")]
+    fn chunk_limit() {
+        let _ = DefaultDirectManagerBuilder::new().set_chunk_limit(0);
     }
 }
