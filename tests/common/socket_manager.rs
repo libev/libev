@@ -21,6 +21,7 @@ use libev::entities::channel::middleman::BufferedChannel;
 use libev::events::GenericEvent;
 use libev::hooks::{EventListener, ListenerAdapter};
 use libev::requests::sockactions::SocketAction;
+use libev::utils::FileUpload;
 use libev::utils::concurrent::{self, CompletableFuture, ScheduledThreadPoolExecutor};
 use libev::unix::DefaultDirectManagerBuilder;
 use libev::{DefaultSocketManagerBuilder, ManagerBase, ManagerType, SocketManager};
@@ -669,6 +670,40 @@ impl ListenerAdapter<BytesMut, BytesMut> for BufferBulkWriteAdapter {
 
     async fn on_message_received(&mut self, channel: &mut BufferedChannel<BytesMut, BytesMut>, message: BytesMut) -> io::Result<()> {
         channel.on_message_received(message);
+        Ok(())
+    }
+
+    async fn write(&mut self, channel: &mut BufferedChannel<BytesMut, BytesMut>, message: BytesMut) -> io::Result<()> {
+        channel.write(message)
+    }
+}
+
+struct FileHandler {
+    path: std::path::PathBuf,
+    callback: Sender<bool>,
+}
+
+impl EventListener<BytesMut, BytesMut> for FileHandler {}
+
+impl ListenerAdapter<BytesMut, BytesMut> for FileHandler {
+    async fn on_ready(&mut self, channel: &mut BufferedChannel<BytesMut, BytesMut>) -> io::Result<()> {
+        let callback = self.callback.clone();
+        channel
+            .send_message(BytesMut::from(&b"head"[..]))
+            .add_files([FileUpload::from_data(std::fs::File::open(&self.path)?)])
+            .queue(
+                move |()| {
+                    callback.send(true).ok();
+                },
+                |_| (),
+            )?;
+        channel.send_files([FileUpload::from_data(std::fs::File::open(&self.path)?)]).await?;
+        channel.send_message(BytesMut::from(&b"tail"[..])).await?;
+        channel.close();
+        Ok(())
+    }
+
+    async fn on_message_received(&mut self, _channel: &mut BufferedChannel<BytesMut, BytesMut>, _message: BytesMut) -> io::Result<()> {
         Ok(())
     }
 
@@ -2873,4 +2908,87 @@ fn tasks_queued() {
         receiver.recv_timeout(Duration::from_secs(5)).unwrap();
     }
     assert_eq!(shard.tasks_queued(), 0);
+}
+
+fn file_upload_with(socket_pool: ScheduledThreadPoolExecutor, name: &str) {
+    let payload = payload(4 * 1024 * 1024 + 7, 3);
+    let path = std::env::temp_dir().join(format!("libev-{name}-{}.bin", std::process::id()));
+    std::fs::write(&path, &payload).unwrap();
+    let (sender, receiver) = mpsc::channel();
+    let server = DefaultSocketManagerBuilder::new()
+        .set_socket_pool(socket_pool)
+        .add_event_listener_provider({
+            let path = path.clone();
+            move || FileHandler {
+                path: path.clone(),
+                callback: sender.clone(),
+            }
+        })
+        .build()
+        .unwrap();
+    let address = server.bind("127.0.0.1:0").unwrap();
+
+    let mut client = TcpStream::connect(address).unwrap();
+    client.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+    let mut received = Vec::new();
+    client.read_to_end(&mut received).unwrap();
+    assert_eq!(received.len(), 2 * payload.len() + 8);
+    assert_eq!(&received[..4], b"head");
+    assert!(received[4..4 + payload.len()] == payload[..]);
+    assert!(received[4 + payload.len()..4 + 2 * payload.len()] == payload[..]);
+    assert_eq!(&received[4 + 2 * payload.len()..], b"tail");
+    assert!(receiver.recv_timeout(Duration::from_secs(5)).unwrap());
+    server.shutdown();
+    std::fs::remove_file(&path).unwrap();
+}
+
+#[test]
+fn file_upload() {
+    file_upload_with(shard_manager(1), "file-upload");
+}
+
+#[test]
+fn unix_file_upload() {
+    let payload = payload(1024 * 1024 + 7, 5);
+    let file = std::env::temp_dir().join(format!("libev-unix-file-upload-{}.bin", std::process::id()));
+    std::fs::write(&file, &payload).unwrap();
+    let path = unix_path("unix-file-upload");
+    let (sender, receiver) = mpsc::channel();
+    let server = DefaultDirectManagerBuilder::new()
+        .set_socket_pool(shard_manager(1))
+        .add_event_listener_provider({
+            let file = file.clone();
+            move || FileHandler {
+                path: file.clone(),
+                callback: sender.clone(),
+            }
+        })
+        .build()
+        .unwrap();
+    server.bind(&path).unwrap();
+
+    let client = Socket::new(Domain::UNIX, Type::STREAM, None).unwrap();
+    client.connect(&socket2::SockAddr::unix(&path).unwrap()).unwrap();
+    client.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+    let mut received = Vec::new();
+    (&client).read_to_end(&mut received).unwrap();
+    assert_eq!(received.len(), 2 * payload.len() + 8);
+    assert!(received[4..4 + payload.len()] == payload[..]);
+    assert_eq!(&received[4 + 2 * payload.len()..], b"tail");
+    assert!(receiver.recv_timeout(Duration::from_secs(5)).unwrap());
+    server.shutdown();
+    std::fs::remove_file(&path).unwrap();
+    std::fs::remove_file(&file).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn file_upload_epoll() {
+    let socket_pool = ScheduledThreadPoolExecutor::with_factory(
+        1,
+        64,
+        libev::handle::CompletionService::epoll_factory(),
+    )
+    .unwrap();
+    file_upload_with(socket_pool, "file-upload-epoll");
 }

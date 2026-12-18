@@ -23,7 +23,7 @@ use crate::events::message::MessageReceivedEvent;
 use crate::events::{Event, GenericEvent};
 use crate::requests::sockactions::MessageCreateAction;
 use crate::requests::{Command, Parent, WriteCompletion, send};
-use crate::utils::Buffer;
+use crate::utils::{Buffer, FileUpload};
 use crate::utils::{EventQueue, Payload};
 use crate::{Manager, ManagerBase};
 use futures_sink::Sink;
@@ -192,6 +192,31 @@ impl<N, P> BufferedChannel<N, P> {
         }
     }
 
+    /// Request to write a file via this channel, after the messages written before it.
+    ///
+    /// The previous listener gets it in [`ListenerAdapter::write_file`], and the first one sends it to the socket
+    /// without copying it. This does not request a flush, call [`flush`] for that.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NotConnected`] if the channel has been closed.
+    ///
+    /// [`ListenerAdapter::write_file`]: crate::hooks::ListenerAdapter::write_file
+    /// [`flush`]: Self::flush
+    /// [`NotConnected`]: io::ErrorKind::NotConnected
+    pub fn write_file(&mut self, file: FileUpload) -> io::Result<()> {
+        self.send(Command::File(file, None))
+    }
+
+    /// Request to write a file via this channel, with a [`WriteCompletion`].
+    pub(crate) fn write_file_notify(&mut self, file: FileUpload, completion: WriteCompletion) {
+        if !self.buffer.borrow().is_open() {
+            completion.complete(Err(io::ErrorKind::NotConnected.into()));
+        } else {
+            send(&self.parent, Command::File(file, Some(completion))).ok();
+        }
+    }
+
     /// Request to pass a user defined event towards the socket, in the same order as the messages written.
     ///
     /// The previous listeners get it in [`EventListener::handle_event`], so a listener can tell a listener before it
@@ -239,7 +264,23 @@ impl<N, P> BufferedChannel<N, P> {
     ///
     /// [`MessageCreateAction::queue`]: crate::requests::sockactions::SocketAction::queue
     pub fn send_message(&mut self, message: P) -> MessageCreateAction<'_, N, P> {
-        MessageCreateAction::new(self, message)
+        MessageCreateAction::new(self, Some(message))
+    }
+
+    /// Send files to this channel.
+    ///
+    /// The files are sent in order, without being copied into messages. Once the files are handed off, the channel
+    /// closes them by itself after they were sent.
+    ///
+    /// This requires an additional step to complete the execution, for example when you call
+    /// [`MessageCreateAction::queue`].
+    ///
+    /// [`MessageCreateAction::queue`]: crate::requests::sockactions::SocketAction::queue
+    pub fn send_files(
+        &mut self,
+        files: impl IntoIterator<Item = FileUpload>,
+    ) -> MessageCreateAction<'_, N, P> {
+        MessageCreateAction::new(self, None).add_files(files)
     }
 
     /// Close down the current connection of this channel.

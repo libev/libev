@@ -14,12 +14,15 @@
  * limitations under the License.
  */
 
+use crate::utils::buffer::AttachedFile;
 use bytes::BytesMut;
 use rustix::io::Errno;
 #[cfg(not(target_os = "macos"))]
 use rustix::net::SocketFlags;
 use socket2::{Domain, SockAddr, Socket, Type};
 use std::io;
+#[cfg(any(target_os = "macos", target_os = "freebsd"))]
+use std::{os::fd::AsRawFd, ptr};
 
 fn new_socket(domain: Domain) -> io::Result<Socket> {
     #[cfg(target_os = "macos")]
@@ -150,6 +153,82 @@ pub(crate) fn receive(stream: &Socket, buffer: &mut BytesMut) -> io::Result<usiz
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(error) => return Err(error),
         }
+    }
+}
+
+/// Sends the next part of the file of the `attachment` to the `stream` without copying it, and returns its length.
+pub(crate) fn upload(stream: &Socket, attachment: &mut AttachedFile) -> io::Result<usize> {
+    let count = usize::try_from(attachment.remaining())
+        .unwrap_or(usize::MAX)
+        .min(0x7fff_f000);
+    loop {
+        match upload_chunk(stream, attachment, count) {
+            Ok(0) if count > 0 => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(length) => {
+                attachment.position += length as u64;
+                return Ok(length);
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn upload_chunk(stream: &Socket, attachment: &AttachedFile, count: usize) -> io::Result<usize> {
+    let mut position = attachment.position;
+    Ok(rustix::fs::sendfile(
+        stream,
+        &attachment.file,
+        Some(&mut position),
+        count,
+    )?)
+}
+
+#[cfg(target_os = "macos")]
+fn upload_chunk(stream: &Socket, attachment: &AttachedFile, count: usize) -> io::Result<usize> {
+    let mut length = count as libc::off_t;
+    // SAFETY: The descriptors are open for the whole call, and `length` is a valid `off_t` that the call writes the
+    // number of sent bytes to. There are no headers or trailers.
+    let result = unsafe {
+        libc::sendfile(
+            attachment.file.as_raw_fd(),
+            stream.as_raw_fd(),
+            attachment.position as libc::off_t,
+            &mut length,
+            ptr::null_mut(),
+            0,
+        )
+    };
+    uploaded(result, length)
+}
+
+#[cfg(target_os = "freebsd")]
+fn upload_chunk(stream: &Socket, attachment: &AttachedFile, count: usize) -> io::Result<usize> {
+    let mut length: libc::off_t = 0;
+    // SAFETY: The descriptors are open for the whole call, and `length` is a valid `off_t` that the call writes the
+    // number of sent bytes to. There are no headers or trailers.
+    let result = unsafe {
+        libc::sendfile(
+            attachment.file.as_raw_fd(),
+            stream.as_raw_fd(),
+            attachment.position as libc::off_t,
+            count,
+            ptr::null_mut(),
+            &mut length,
+            0,
+        )
+    };
+    uploaded(result, length)
+}
+
+/// The number of bytes that `sendfile` has sent, which it also reports when it was interrupted or would block.
+#[cfg(any(target_os = "macos", target_os = "freebsd"))]
+fn uploaded(result: libc::c_int, length: libc::off_t) -> io::Result<usize> {
+    if result == 0 || length > 0 {
+        Ok(length as usize)
+    } else {
+        Err(io::Error::last_os_error())
     }
 }
 

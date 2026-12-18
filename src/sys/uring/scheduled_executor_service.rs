@@ -25,7 +25,7 @@ use io_uring::{cqueue, opcode, squeue, types};
 use rustix::net::SocketFlags;
 use socket2::{SockAddr, Socket};
 use std::io::{self, IoSlice};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, RawFd};
 use std::ptr;
 use std::slice;
 
@@ -229,6 +229,26 @@ impl ScheduledExecutorService {
                 .user_data(user_data(self.socket_id, opcode::Writev::CODE)),
         )?;
         self.array.writes.insert(self.socket_id, packet);
+        self.array.response_total += 1;
+        Ok(())
+    }
+
+    /// Moves at most `length` bytes from the `input` at the `offset`, or at its current position if it is `-1`, to the
+    /// `output` without copying them.
+    pub(crate) fn upload(
+        &mut self,
+        input: RawFd,
+        offset: i64,
+        output: RawFd,
+        length: u32,
+    ) -> io::Result<()> {
+        let port = ring(&self.port)?;
+        let upload = opcode::Splice::new(types::Fd(input), offset, types::Fd(output), -1, length);
+        port.enqueue_sqe(
+            upload
+                .build()
+                .user_data(user_data(self.socket_id, opcode::Splice::CODE)),
+        )?;
         self.array.response_total += 1;
         Ok(())
     }
