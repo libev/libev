@@ -16,6 +16,7 @@
 
 use crate::events::GenericEvent;
 use crate::requests::WriteCompletion;
+use crate::utils::FileUpload;
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::io;
@@ -35,6 +36,7 @@ type Commands<T> = VecDeque<Command<T>>;
 /// A request of a channel to its previous listener.
 pub enum Command<T> {
     Write(T, Option<WriteCompletion>),
+    File(FileUpload, Option<WriteCompletion>),
     Flush,
     Close,
     Event(Box<dyn GenericEvent>),

@@ -17,6 +17,7 @@
 use crate::entities::channel::mixin::middleman::BufferedChannelMixin;
 use crate::handle::SocketHandler;
 use crate::handle::{BorrowedSocket, Completion, ConnectFuture, as_socket, socket};
+use crate::utils::buffer::AttachedFile;
 use crate::utils::concurrent::{CompletableFuture, ScheduledExecutorService};
 use crate::{Manager, ManagerBase};
 use bytes::BytesMut;
@@ -130,14 +131,39 @@ pub(crate) trait SocketChannelMixin: Sized {
         SocketHandler::execute(self, manager)
     }
 
+    fn upload(
+        &mut self,
+        manager: &mut ScheduledExecutorService,
+        attachment: AttachedFile,
+    ) -> io::Result<()>;
+
     fn send(&mut self, manager: &mut ScheduledExecutorService) -> io::Result<()> {
-        let state = self.state_mut();
-        if state.sending.is_none() {
+        while self.state().sending.is_none() {
+            let state = self.state_mut();
             let limit = state.channel.socket_manager().packet_limit();
-            let messages = state.channel.buffer().borrow_mut().read(limit);
+            let (messages, attachment) = {
+                let mut buffer = state.channel.buffer().borrow_mut();
+                let messages = buffer.read(limit);
+                let attachment = if messages.is_empty() {
+                    buffer.take_file()
+                } else {
+                    None
+                };
+                (messages, attachment)
+            };
             if !messages.is_empty() {
                 state.sending = Some(messages.iter().map(BytesMut::len).sum());
-                self.do_write(manager, messages)?;
+                return self.do_write(manager, messages);
+            }
+            match attachment {
+                Some(attachment) if attachment.remaining() == 0 => {
+                    state.channel.handle_response(attachment.size());
+                }
+                Some(attachment) => {
+                    state.sending = Some(attachment.size());
+                    return self.upload(manager, attachment);
+                }
+                None => break,
             }
         }
         Ok(())

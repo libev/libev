@@ -24,13 +24,13 @@ use socket2::{SockAddr, Socket};
 use std::io;
 use std::mem;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::os::windows::io::AsRawSocket;
+use std::os::windows::io::{AsRawHandle, AsRawSocket};
 use std::ptr;
 use std::sync::OnceLock;
 use windows_sys::Win32::Networking::WinSock::{
     AcceptEx, LPFN_CONNECTEX, SIO_GET_EXTENSION_FUNCTION_POINTER, SOCKADDR_STORAGE, SOCKET,
-    SOCKET_ERROR, WSA_IO_PENDING, WSABUF, WSAGetLastError, WSAID_CONNECTEX, WSAIoctl, WSARecv,
-    WSASend,
+    SOCKET_ERROR, TransmitFile, WSA_IO_PENDING, WSABUF, WSAGetLastError, WSAID_CONNECTEX, WSAIoctl,
+    WSARecv, WSASend,
 };
 use windows_sys::Win32::System::IO::{OVERLAPPED, OVERLAPPED_ENTRY};
 use windows_sys::core::GUID;
@@ -126,6 +126,33 @@ impl ScheduledExecutorService {
                 overlapped,
                 None,
             )
+        })
+    }
+
+    pub(crate) fn write_file<S: AsRawSocket>(
+        &mut self,
+        socket: &S,
+        packet: Box<Event>,
+    ) -> io::Result<()> {
+        let attachment = packet.attachment().ok_or(io::ErrorKind::InvalidInput)?;
+        let file = attachment.file.as_raw_handle();
+        let count = attachment.remaining().min(0x7fff_fffe) as u32;
+        self.submit(packet, Event::FILE, |_, overlapped| {
+            // SAFETY: The file is inside of the boxed request with the `overlapped`, which is kept in `requests` until
+            // the operation has completed, so the handle stays open and the `overlapped` does not move. The offset of
+            // the `overlapped` is the position of the file to send from. There are no buffers before or after it.
+            let data = unsafe {
+                TransmitFile(
+                    socket.as_raw_socket() as SOCKET,
+                    file,
+                    count,
+                    0,
+                    overlapped,
+                    ptr::null(),
+                    0,
+                )
+            };
+            if data == 0 { SOCKET_ERROR } else { 0 }
         })
     }
 

@@ -19,6 +19,7 @@ use crate::handle::SocketHandler;
 use crate::handle::event::Event;
 use crate::handle::socket;
 use crate::handle::{SocketChannelMixin, SocketChannelState};
+use crate::utils::buffer::AttachedFile;
 use crate::utils::concurrent::{CompletableFuture, ScheduledExecutorService};
 use crate::{Manager, ManagerBase};
 use bytes::BytesMut;
@@ -123,6 +124,13 @@ impl SocketChannelMixin for SocketChannel {
                 manager.array.events.push(content);
                 self.handle_response(manager)
             }
+            Event::FILE if content.advance_attachment()? => {
+                Ok(manager.write_file(&self.state.socket, content).is_ok())
+            }
+            Event::FILE => {
+                manager.array.events.push(content);
+                self.handle_response(manager)
+            }
             _ => Ok(false),
         }
     }
@@ -139,5 +147,15 @@ impl SocketChannelMixin for SocketChannel {
     ) -> io::Result<()> {
         let event = Event::recycle(manager.array.events.pop(), messages);
         manager.write(&self.state.socket, event)
+    }
+
+    fn upload(
+        &mut self,
+        manager: &mut ScheduledExecutorService,
+        attachment: AttachedFile,
+    ) -> io::Result<()> {
+        let mut event = Event::recycle(manager.array.events.pop(), Vec::new());
+        event.set_attachment(attachment);
+        manager.write_file(&self.state.socket, event)
     }
 }

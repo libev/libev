@@ -17,8 +17,8 @@
 use crate::entities::channel::concrete::ThreadChannel;
 use crate::entities::channel::middleman::BufferedChannel;
 use crate::requests::{Command, Parent, Requester};
-use crate::utils::Buffer;
 use crate::utils::cache::ChannelCacheView;
+use crate::utils::{Buffer, FileUpload};
 use crate::utils::{EventManager, EventQueue};
 use crate::{Manager, ManagerBase};
 use bytes::BytesMut;
@@ -70,6 +70,14 @@ impl SocketSink {
             self.socket_manager.large_threshold(),
         )
     }
+
+    fn write_file(&self, file: FileUpload) -> io::Result<()> {
+        self.buffer.borrow_mut().write_file(
+            file,
+            self.socket_manager.threshold(),
+            self.socket_manager.large_threshold(),
+        )
+    }
 }
 
 impl Requester<BytesMut> for SocketSink {
@@ -78,6 +86,11 @@ impl Requester<BytesMut> for SocketSink {
             Command::Write(message, None) => self.write(message),
             Command::Write(message, Some(completion)) => {
                 completion.complete(self.write(message));
+                Ok(())
+            }
+            Command::File(file, None) => self.write_file(file),
+            Command::File(file, Some(completion)) => {
+                completion.complete(self.write_file(file));
                 Ok(())
             }
             Command::Flush => {

@@ -19,7 +19,7 @@ use crate::handle::SocketHandler;
 use crate::handle::event::Event;
 use crate::handle::socket;
 use crate::handle::{self, ConnectFuture, READABLE, WRITABLE};
-use crate::utils::buffer;
+use crate::utils::buffer::{self, AttachedFile};
 use crate::utils::concurrent::{CompletableFuture, ScheduledExecutorService};
 use crate::{Manager, ManagerBase};
 use bytes::BytesMut;
@@ -38,6 +38,7 @@ pub struct SocketChannel {
     socket_address: Option<SockAddr>,
     sending: usize,
     packet: Vec<BytesMut>,
+    attachment: Option<AttachedFile>,
     flags: u32,
     closing: bool,
     connection: ConnectFuture,
@@ -97,6 +98,7 @@ impl SocketChannel {
             socket_address,
             sending: 0,
             packet: Vec::new(),
+            attachment: None,
             flags: 0,
             closing: false,
             connection,
@@ -144,14 +146,34 @@ impl SocketChannel {
         let packet = buffer.read(self.channel.socket_manager().packet_limit());
         buffer.reuse(mem::replace(&mut self.packet, packet));
         self.sending = self.packet.iter().map(BytesMut::len).sum();
+        if self.packet.is_empty() {
+            self.attachment = buffer.take_file();
+            if let Some(attachment) = &self.attachment {
+                self.sending = attachment.size();
+            }
+        }
+    }
+
+    fn is_idle(&self) -> bool {
+        self.packet.is_empty() && self.attachment.is_none()
     }
 
     fn send(&mut self) -> io::Result<bool> {
-        if self.packet.is_empty() {
+        if self.is_idle() {
             self.next_packet();
-            if self.packet.is_empty() {
+            if self.is_idle() {
                 return Ok(false);
             }
+        }
+        if let Some(attachment) = &mut self.attachment {
+            while attachment.remaining() > 0 {
+                match socket::upload(&self.socket, attachment) {
+                    Ok(_) => {}
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(false),
+                    Err(error) => return Err(error),
+                }
+            }
+            self.attachment = None;
         }
         while !self.packet.is_empty() {
             let mut slices = [IoSlice::new(&[]); 64];
@@ -253,7 +275,7 @@ impl SocketHandler for SocketChannel {
         while self.send()? {
             self.channel.execute(manager);
         }
-        if self.packet.is_empty() {
+        if self.is_idle() {
             self.disable_flag(manager, WRITABLE)?;
         } else {
             self.enable_flag(manager, WRITABLE)?;
@@ -270,11 +292,11 @@ impl SocketHandler for SocketChannel {
         } else {
             self.disable_flag(manager, READABLE)?;
         }
-        if !is_open && !self.packet.is_empty() && !self.closing {
+        if !is_open && !self.is_idle() && !self.closing {
             self.closing = true;
             manager.close_after(self.channel.socket_manager().shutdown_timeout());
         }
-        Ok(is_open || !self.packet.is_empty())
+        Ok(is_open || !self.is_idle())
     }
 
     fn socket(&self) -> BorrowedFd<'_> {

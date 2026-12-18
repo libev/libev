@@ -17,6 +17,7 @@
 use crate::entities::channel::middleman::BufferedChannel;
 use crate::events::{GenericEvent, Sealed};
 use crate::hooks::EventListener;
+use crate::utils::FileUpload;
 use std::any::Any;
 use std::io;
 
@@ -92,6 +93,17 @@ pub trait ListenerAdapter<I: Any + Send, O: Any + Send, E: ?Sized + Sealed = dyn
 
     /// Handles a message from the next listener, for example to encode it.
     async fn write(&mut self, channel: &mut BufferedChannel<O, I>, message: O) -> io::Result<()>;
+
+    /// Handles a file from the next listener, which by default is passed on as it is.
+    ///
+    /// A listener which changes the bytes of its messages, for example to encrypt them, has to handle the file too.
+    async fn write_file(
+        &mut self,
+        channel: &mut BufferedChannel<O, I>,
+        file: FileUpload,
+    ) -> io::Result<()> {
+        channel.write_file(file)
+    }
 
     /// Handles [`BufferedChannel::close`] of the next listener.
     async fn close(&mut self, channel: &mut BufferedChannel<O, I>) -> io::Result<()> {

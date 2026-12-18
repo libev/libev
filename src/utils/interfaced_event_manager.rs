@@ -120,6 +120,11 @@ where
                 completion.complete(self.listener.write(&mut self.channel, message).await);
                 Ok(())
             }
+            Command::File(file, None) => self.listener.write_file(&mut self.channel, file).await,
+            Command::File(file, Some(completion)) => {
+                completion.complete(self.listener.write_file(&mut self.channel, file).await);
+                Ok(())
+            }
             Command::Flush => {
                 self.channel.flush();
                 Ok(())

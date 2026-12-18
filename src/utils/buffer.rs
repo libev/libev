@@ -14,15 +14,44 @@
  * limitations under the License.
  */
 
+use crate::utils::FileUpload;
 #[cfg(unix)]
 use bytes::Buf;
 use bytes::BytesMut;
+use std::collections::VecDeque;
+use std::fs::File;
 use std::{io, mem};
+
+/// Represents files that are attached to requests.
+///
+/// The file is sent from its `position` to its `length`.
+pub(crate) struct AttachedFile {
+    pub(crate) file: File,
+    pub(crate) position: u64,
+    pub(crate) length: u64,
+}
+
+impl AttachedFile {
+    /// The size of the file as counted in the queue of the buffer.
+    pub(crate) fn size(&self) -> usize {
+        usize::try_from(self.length).unwrap_or(usize::MAX)
+    }
+
+    pub(crate) fn remaining(&self) -> u64 {
+        self.length - self.position
+    }
+}
 
 #[derive(Default)]
 pub struct Buffer {
     queued: Vec<BytesMut>,
     ready: Vec<BytesMut>,
+    /// The files with the number of messages that were written before each of them.
+    files: VecDeque<(usize, AttachedFile)>,
+    /// The number of files at the front of `files` that are flushed.
+    files_ready: usize,
+    message_count: usize,
+    read_count: usize,
     closed: bool,
     input_shutdown: bool,
     size: usize,
@@ -54,6 +83,29 @@ impl Buffer {
         self.size += message.len();
         self.update(threshold, large_threshold);
         self.queued.push(message);
+        self.message_count += 1;
+        Ok(())
+    }
+
+    /// Queues the `file` after the messages that were written before it.
+    pub fn write_file(
+        &mut self,
+        file: FileUpload,
+        threshold: usize,
+        large_threshold: usize,
+    ) -> io::Result<()> {
+        if self.closed {
+            return Err(io::ErrorKind::NotConnected.into());
+        }
+        let file = file.into_data();
+        let attachment = AttachedFile {
+            length: file.metadata()?.len(),
+            file,
+            position: 0,
+        };
+        self.size = self.size.saturating_add(attachment.size());
+        self.update(threshold, large_threshold);
+        self.files.push_back((self.message_count, attachment));
         Ok(())
     }
 
@@ -68,14 +120,37 @@ impl Buffer {
         } else {
             self.ready.append(&mut self.queued);
         }
+        self.files_ready = self.files.len();
     }
 
+    /// Takes at most `limit` flushed messages, up to the next file.
     pub fn read(&mut self, limit: usize) -> Vec<BytesMut> {
-        if self.ready.len() <= limit {
+        let limit = match self.files.front() {
+            Some((message_count, _)) => limit.min(message_count - self.read_count),
+            None => limit,
+        };
+        let messages = if limit == 0 {
+            Vec::new()
+        } else if self.ready.len() <= limit {
             mem::take(&mut self.ready)
         } else {
             let rest = self.ready.split_off(limit);
             mem::replace(&mut self.ready, rest)
+        };
+        self.read_count += messages.len();
+        messages
+    }
+
+    /// Takes the next file, if it is flushed and all the messages before it have been taken.
+    pub(crate) fn take_file(&mut self) -> Option<AttachedFile> {
+        match self.files.front() {
+            Some((message_count, _))
+                if self.files_ready > 0 && *message_count == self.read_count =>
+            {
+                self.files_ready -= 1;
+                self.files.pop_front().map(|(_, attachment)| attachment)
+            }
+            _ => None,
         }
     }
 
@@ -153,6 +228,36 @@ mod tests {
         assert_eq!(buffers, [BytesMut::from(&b"g"[..])]);
         super::advance(&mut buffers, 1);
         assert!(buffers.is_empty());
+    }
+
+    #[test]
+    fn write_file() {
+        let path = std::env::temp_dir().join(format!("libev-buffer-{}.bin", std::process::id()));
+        std::fs::write(&path, b"file").unwrap();
+        let file = || FileUpload::from_data(File::open(&path).unwrap());
+        let mut buffer = Buffer::default();
+        buffer.write(BytesMut::from(&b"head"[..]), 64, 128).unwrap();
+        buffer.write_file(file(), 64, 128).unwrap();
+        buffer.write(BytesMut::from(&b"tail"[..]), 64, 128).unwrap();
+        assert_eq!(buffer.bytes_queued(), 12);
+        assert!(buffer.read(16).is_empty());
+        assert!(buffer.take_file().is_none());
+
+        buffer.emit();
+        assert!(buffer.take_file().is_none());
+        assert_eq!(buffer.read(16), [BytesMut::from(&b"head"[..])]);
+        assert!(buffer.read(16).is_empty());
+        let attachment = buffer.take_file().unwrap();
+        assert_eq!((attachment.position, attachment.length), (0, 4));
+        assert_eq!(buffer.read(16), [BytesMut::from(&b"tail"[..])]);
+
+        buffer.write_file(file(), 64, 128).unwrap();
+        assert!(buffer.take_file().is_none());
+        buffer.emit();
+        assert!(buffer.take_file().is_some());
+        buffer.close();
+        assert!(buffer.write_file(file(), 64, 128).is_err());
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]

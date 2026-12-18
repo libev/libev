@@ -21,6 +21,8 @@ pub mod cache;
 pub mod concurrent;
 pub(crate) mod config;
 pub(crate) use buffer::Buffer;
+mod file_upload;
+pub use file_upload::FileUpload;
 mod event_manager;
 pub(crate) use event_manager::{
     EventManager, EventManagerProvider, EventManagerProxy, EventQueue, Payload,

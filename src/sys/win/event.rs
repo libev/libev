@@ -16,6 +16,7 @@
 
 //! The completed operations of sockets reported by the I/O completion port.
 use crate::handle::{Completion, Request};
+use crate::utils::buffer::AttachedFile;
 use bytes::{Buf, BufMut, BytesMut};
 use std::any::Any;
 use std::io;
@@ -33,6 +34,7 @@ pub struct Event {
     buffers: Vec<BytesMut>,
     length: usize,
     socket: Option<OwnedSocket>,
+    attachment: Option<AttachedFile>,
     opcode: u32,
 }
 
@@ -41,6 +43,7 @@ impl Event {
     pub(crate) const WRITE: u32 = 1 << 1;
     pub(crate) const CONNECT: u32 = 1 << 2;
     pub(crate) const ACCEPT: u32 = 1 << 3;
+    pub(crate) const FILE: u32 = 1 << 4;
 
     pub(crate) fn new(capacity: usize) -> Box<Self> {
         if capacity == 0 {
@@ -57,6 +60,7 @@ impl Event {
             buffers,
             length: 0,
             socket: None,
+            attachment: None,
             opcode: Event::READ,
         })
     }
@@ -68,7 +72,39 @@ impl Event {
         event.buffers = buffers;
         event.length = 0;
         event.socket = None;
+        event.attachment = None;
         event
+    }
+
+    pub(crate) fn set_attachment(&mut self, attachment: AttachedFile) {
+        self.attachment = Some(attachment);
+    }
+
+    pub(crate) fn attachment(&self) -> Option<&AttachedFile> {
+        self.attachment.as_ref()
+    }
+
+    /// Advances the file that is being sent by the length of the completed operation, and returns whether there is
+    /// more of it to send.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UnexpectedEof`](io::ErrorKind::UnexpectedEof) if nothing was sent, as the file has become shorter.
+    pub(crate) fn advance_attachment(&mut self) -> io::Result<bool> {
+        let Some(attachment) = &mut self.attachment else {
+            return Ok(false);
+        };
+        let length = mem::take(&mut self.length) as u64;
+        if length == 0 && attachment.remaining() > 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        attachment.position += length;
+        if attachment.remaining() > 0 {
+            Ok(true)
+        } else {
+            self.attachment = None;
+            Ok(false)
+        }
     }
 
     pub(crate) fn take_buffers(&mut self) -> Vec<BytesMut> {
@@ -121,6 +157,15 @@ impl Event {
         // SAFETY: An all-zero `OVERLAPPED` is valid, it only has integers and a handle.
         self.overlapped = unsafe { mem::zeroed() };
         match opcode {
+            Event::FILE => {
+                let position = self
+                    .attachment
+                    .as_ref()
+                    .map_or(0, |attachment| attachment.position);
+                self.overlapped.Anonymous.Anonymous.Offset = position as u32;
+                self.overlapped.Anonymous.Anonymous.OffsetHigh = (position >> 32) as u32;
+                call(&[], &mut self.overlapped)
+            }
             Event::READ | Event::ACCEPT => {
                 let buffer = match self.buffers.first_mut() {
                     Some(buffer) => {

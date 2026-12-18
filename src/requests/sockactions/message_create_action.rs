@@ -17,44 +17,93 @@
 use crate::entities::channel::middleman::BufferedChannel;
 use crate::requests::WriteCompletion;
 use crate::requests::sockactions::SocketAction;
+use crate::utils::FileUpload;
+use std::cell::RefCell;
 use std::future::{self, IntoFuture, Ready};
 use std::io;
+use std::rc::Rc;
+
+type Callback = Box<dyn FnOnce(io::Result<()>)>;
 
 /// Specialized [`SocketAction`] used for sending messages to [`BufferedChannel`]s.
 ///
-/// This `struct` is created by [`BufferedChannel::send_message`]. See its documentation for more.
+/// This `struct` is created by [`BufferedChannel::send_message`] and [`BufferedChannel::send_files`]. See their
+/// documentation for more.
 #[must_use]
 pub struct MessageCreateAction<'a, N, P> {
     channel: &'a mut BufferedChannel<N, P>,
-    message: P,
+    message: Option<P>,
+    files: Vec<FileUpload>,
 }
 
 impl<'a, N, P> MessageCreateAction<'a, N, P> {
-    pub(crate) fn new(channel: &'a mut BufferedChannel<N, P>, message: P) -> Self {
-        Self { channel, message }
+    pub(crate) fn new(channel: &'a mut BufferedChannel<N, P>, message: Option<P>) -> Self {
+        Self {
+            channel,
+            message,
+            files: Vec::new(),
+        }
+    }
+
+    /// Adds the provided [`FileUpload`]s, which are sent after the message.
+    pub fn add_files(mut self, files: impl IntoIterator<Item = FileUpload>) -> Self {
+        self.files.extend(files);
+        self
     }
 }
 
 impl<N, P> SocketAction<()> for MessageCreateAction<'_, N, P> {
     fn complete(self) -> io::Result<()> {
-        let data = self.channel.write(self.message);
+        let mut data = match self.message {
+            Some(message) => self.channel.write(message),
+            None => Ok(()),
+        };
+        for file in self.files {
+            data = data.and_then(|()| self.channel.write_file(file));
+        }
         self.channel.flush();
         data
     }
 
-    /// The result is reported once the next listener has handled the message, see [`SocketAction::queue`].
+    /// The result is reported once the next listener has handled the message and the files, see
+    /// [`SocketAction::queue`].
     fn queue<S, F>(self, success: S, failure: F) -> io::Result<()>
     where
         S: FnOnce(()) + 'static,
         F: FnOnce(io::Error) + 'static,
     {
-        self.channel.write_notify(
-            self.message,
-            WriteCompletion::new(move |result| match result {
-                Ok(()) => success(()),
-                Err(error) => failure(error),
-            }),
-        );
+        let callback: Callback = Box::new(move |result| match result {
+            Ok(()) => success(()),
+            Err(error) => failure(error),
+        });
+        let count = usize::from(self.message.is_some()) + self.files.len();
+        if count == 0 {
+            callback(Ok(()));
+            return Ok(());
+        }
+        let state = Rc::new(RefCell::new((count, Some(callback))));
+        let completion = || {
+            let state = Rc::clone(&state);
+            WriteCompletion::new(move |result| {
+                let callback = {
+                    let mut state = state.borrow_mut();
+                    state.0 -= 1;
+                    if result.is_ok() && state.0 > 0 {
+                        return;
+                    }
+                    state.1.take()
+                };
+                if let Some(callback) = callback {
+                    callback(result);
+                }
+            })
+        };
+        if let Some(message) = self.message {
+            self.channel.write_notify(message, completion());
+        }
+        for file in self.files {
+            self.channel.write_file_notify(file, completion());
+        }
         self.channel.flush();
         Ok(())
     }
