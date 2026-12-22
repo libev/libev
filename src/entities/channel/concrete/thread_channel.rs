@@ -17,6 +17,7 @@
 use crate::entities::Snowflake;
 use crate::entities::channel::Channel;
 use crate::entities::channel::middleman::BufferedChannel;
+use crate::events::GenericEvent;
 use crate::requests::sockactions::ThreadMessageCreateAction;
 use crate::utils::concurrent::{Dispatcher, ScheduledExecutorService};
 use std::io;
@@ -122,6 +123,25 @@ impl<N: 'static, P: Send + 'static> ThreadChannel<N, P> {
     /// [`Deadlock`]: io::ErrorKind::Deadlock
     pub fn write(&self, message: P) -> io::Result<()> {
         self.submit(move |channel| channel.write(message))
+    }
+
+    /// Request to pass a user defined event towards the socket from any thread, in the same order as the messages
+    /// written.
+    ///
+    /// The previous listeners get it in [`EventListener::handle_event`]. The event is sent on the thread of the
+    /// channel, the calling thread waits for the result.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NotConnected`] if the channel has been closed, [`BrokenPipe`] if the thread of the channel has been
+    /// shut down and [`Deadlock`] if called on the thread of the channel.
+    ///
+    /// [`EventListener::handle_event`]: crate::hooks::EventListener::handle_event
+    /// [`NotConnected`]: io::ErrorKind::NotConnected
+    /// [`BrokenPipe`]: io::ErrorKind::BrokenPipe
+    /// [`Deadlock`]: io::ErrorKind::Deadlock
+    pub fn send_event(&self, event: Box<dyn GenericEvent>) -> io::Result<()> {
+        self.submit(move |channel| channel.send_event(event))
     }
 
     /// Whether this channel is in slow mode, from any thread.
@@ -236,5 +256,99 @@ impl<N: 'static, P: Send + 'static> Channel for ThreadChannel<N, P> {
 
     fn close(&mut self) -> io::Result<()> {
         ThreadChannel::close(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::DefaultSocketManagerBuilder;
+    use crate::hooks::{EventListener, ListenerAdapter};
+    use crate::utils::concurrent::ScheduledThreadPoolExecutor;
+    use bytes::BytesMut;
+    use std::net::TcpStream;
+    use std::sync::mpsc::Sender;
+    use std::thread;
+    use std::time::Duration;
+
+    struct UserEvent;
+
+    impl GenericEvent for UserEvent {}
+
+    /// Reports its channel once it is ready, and its position for every event of the next listener.
+    #[derive(Clone)]
+    struct UserEventAdapter {
+        channels: Sender<ThreadChannel<BytesMut, BytesMut>>,
+        positions: Sender<usize>,
+    }
+
+    impl EventListener<BytesMut, BytesMut, UserEvent> for UserEventAdapter {
+        async fn handle_event(
+            &mut self,
+            channel: &mut BufferedChannel<BytesMut, BytesMut>,
+            _event: Box<UserEvent>,
+        ) -> io::Result<()> {
+            self.positions.send(channel.thread_channel().position).ok();
+            Ok(())
+        }
+    }
+
+    impl ListenerAdapter<BytesMut, BytesMut, UserEvent> for UserEventAdapter {
+        async fn on_ready(
+            &mut self,
+            channel: &mut BufferedChannel<BytesMut, BytesMut>,
+        ) -> io::Result<()> {
+            self.channels.send(channel.thread_channel().clone()).ok();
+            channel.on_ready();
+            Ok(())
+        }
+
+        async fn on_message_received(
+            &mut self,
+            channel: &mut BufferedChannel<BytesMut, BytesMut>,
+            message: BytesMut,
+        ) -> io::Result<()> {
+            channel.on_message_received(message);
+            Ok(())
+        }
+
+        async fn write(
+            &mut self,
+            channel: &mut BufferedChannel<BytesMut, BytesMut>,
+            message: BytesMut,
+        ) -> io::Result<()> {
+            channel.write(message)
+        }
+    }
+
+    #[test]
+    fn send_event() {
+        let timeout = Duration::from_secs(5);
+        let (channels, ready) = mpsc::channel();
+        let (positions, handled) = mpsc::channel();
+        let adapter = UserEventAdapter {
+            channels,
+            positions,
+        };
+        let server = DefaultSocketManagerBuilder::new()
+            .set_socket_pool(ScheduledThreadPoolExecutor::new(1, 64).unwrap())
+            .add_event_listener(adapter.clone())
+            .add_event_listener(adapter)
+            .build()
+            .unwrap();
+        let address = server.bind("127.0.0.1:0").unwrap();
+        let _client = TcpStream::connect(address).unwrap();
+
+        let previous = ready.recv_timeout(timeout).unwrap();
+        let channel = ready.recv_timeout(timeout).unwrap();
+        thread::spawn(move || {
+            channel.send_event(Box::new(UserEvent)).unwrap();
+            assert_eq!(handled.recv_timeout(timeout).unwrap(), previous.position);
+            channel.close().unwrap();
+            let error = channel.send_event(Box::new(UserEvent)).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::NotConnected);
+        })
+        .join()
+        .unwrap();
     }
 }
