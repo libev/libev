@@ -303,9 +303,9 @@ impl ListenerAdapter<BytesMut, BytesMut> for ChannelTimeoutAdapter {
 #[derive(Clone)]
 struct StringHandler;
 
-impl EventListener<BytesMut, String> for StringHandler {}
+impl EventListener<BytesMut, String, dyn GenericEvent, String, BytesMut> for StringHandler {}
 
-impl ListenerAdapter<BytesMut, String> for StringHandler {
+impl ListenerAdapter<BytesMut, String, dyn GenericEvent, String, BytesMut> for StringHandler {
     async fn on_message_received(&mut self, channel: &mut BufferedChannel<String, BytesMut>, message: BytesMut) -> io::Result<()> {
         let text = String::from_utf8(message.to_vec()).map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?;
         channel.on_message_received(text);
@@ -1762,14 +1762,14 @@ struct SwitchableHandler {
     uppercase: bool,
 }
 
-impl EventListener<BytesMut, String, Uppercase> for SwitchableHandler {
+impl EventListener<BytesMut, String, Uppercase, String, BytesMut> for SwitchableHandler {
     async fn handle_event(&mut self, _channel: &mut BufferedChannel<String, BytesMut>, _event: Box<Uppercase>) -> io::Result<()> {
         self.uppercase = true;
         Ok(())
     }
 }
 
-impl ListenerAdapter<BytesMut, String, Uppercase> for SwitchableHandler {
+impl ListenerAdapter<BytesMut, String, Uppercase, String, BytesMut> for SwitchableHandler {
     async fn on_message_received(&mut self, channel: &mut BufferedChannel<String, BytesMut>, message: BytesMut) -> io::Result<()> {
         let text = String::from_utf8_lossy(&message).into_owned();
         channel.on_message_received(text);
@@ -1821,9 +1821,9 @@ fn send_event() {
 #[derive(Clone)]
 struct EventFiringHandler;
 
-impl EventListener<BytesMut, String> for EventFiringHandler {}
+impl EventListener<BytesMut, String, dyn GenericEvent, String, BytesMut> for EventFiringHandler {}
 
-impl ListenerAdapter<BytesMut, String> for EventFiringHandler {
+impl ListenerAdapter<BytesMut, String, dyn GenericEvent, String, BytesMut> for EventFiringHandler {
     async fn on_message_received(&mut self, channel: &mut BufferedChannel<String, BytesMut>, message: BytesMut) -> io::Result<()> {
         channel.on_generic_event(Box::new(Lowercase));
         channel.on_generic_event(Box::new(Uppercase));
@@ -1959,9 +1959,9 @@ fn sink() {
 #[derive(Clone)]
 struct RejectingEncoder;
 
-impl EventListener<BytesMut, String> for RejectingEncoder {}
+impl EventListener<BytesMut, String, dyn GenericEvent, String, BytesMut> for RejectingEncoder {}
 
-impl ListenerAdapter<BytesMut, String> for RejectingEncoder {
+impl ListenerAdapter<BytesMut, String, dyn GenericEvent, String, BytesMut> for RejectingEncoder {
     async fn on_message_received(&mut self, channel: &mut BufferedChannel<String, BytesMut>, message: BytesMut) -> io::Result<()> {
         channel.on_message_received(String::from_utf8_lossy(&message).into_owned());
         Ok(())
@@ -2991,4 +2991,67 @@ fn file_upload_epoll() {
     )
     .unwrap();
     file_upload_with(socket_pool, "file-upload-epoll");
+}
+
+/// Decodes the messages to strings and encodes the lengths that the next listener writes.
+#[derive(Clone)]
+struct LengthCodec;
+
+impl EventListener<BytesMut, usize, dyn GenericEvent, String, BytesMut> for LengthCodec {}
+
+impl ListenerAdapter<BytesMut, usize, dyn GenericEvent, String, BytesMut> for LengthCodec {
+    async fn on_message_received(&mut self, channel: &mut BufferedChannel<String, BytesMut>, message: BytesMut) -> io::Result<()> {
+        channel.on_message_received(String::from_utf8_lossy(&message).into_owned());
+        Ok(())
+    }
+
+    async fn write(&mut self, channel: &mut BufferedChannel<String, BytesMut>, message: usize) -> io::Result<()> {
+        channel.write(BytesMut::from(message.to_string().as_bytes()))
+    }
+}
+
+/// Answers every string with its length.
+#[derive(Clone)]
+struct LengthAdapter {
+    callback: Sender<ThreadChannel<String, usize>>,
+}
+
+impl EventListener<String, usize> for LengthAdapter {}
+
+impl ListenerAdapter<String, usize> for LengthAdapter {
+    async fn on_ready(&mut self, channel: &mut BufferedChannel<String, usize>) -> io::Result<()> {
+        self.callback.send(channel.thread_channel().clone()).ok();
+        Ok(())
+    }
+
+    async fn on_message_received(&mut self, channel: &mut BufferedChannel<String, usize>, message: String) -> io::Result<()> {
+        channel.send_message(message.len()).await
+    }
+
+    async fn write(&mut self, channel: &mut BufferedChannel<String, usize>, message: usize) -> io::Result<()> {
+        channel.write(message)
+    }
+}
+
+#[test]
+fn message_types() {
+    let (sender, receiver) = mpsc::channel();
+    let server = DefaultSocketManagerBuilder::new()
+        .set_socket_pool(shard_manager(1))
+        .add_event_listener(LengthCodec)
+        .add_event_listener(LengthAdapter { callback: sender })
+        .build()
+        .unwrap();
+    let address = server.bind("127.0.0.1:0").unwrap();
+
+    let mut client = TcpStream::connect(address).unwrap();
+    client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let channel = receiver.recv_timeout(Duration::from_secs(5)).unwrap();
+    let mut received = [0; 1];
+    client.write_all(b"ping").unwrap();
+    client.read_exact(&mut received).unwrap();
+    assert_eq!(&received, b"4");
+    thread::spawn(move || channel.send_message(7).complete().unwrap()).join().unwrap();
+    client.read_exact(&mut received).unwrap();
+    assert_eq!(&received, b"7");
 }
