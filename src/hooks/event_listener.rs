@@ -29,7 +29,14 @@ use std::io;
 /// [`ListenerAdapter`]: crate::hooks::ListenerAdapter
 /// [`DefaultSocketManagerBuilder`]: crate::DefaultSocketManagerBuilder
 #[allow(async_fn_in_trait)]
-pub trait EventListener<I: Any + Send, O: Any + Send, E: ?Sized + Sealed = dyn GenericEvent> {
+pub trait EventListener<
+    I: Any + Send,
+    O: Any + Send,
+    E: ?Sized + Sealed = dyn GenericEvent,
+    N: Any + Send = I,
+    P: Any + Send = O,
+>
+{
     /// Handles any [`GenericEvent`] of type `E` pushed by [`BufferedChannel::on_generic_event`].
     ///
     /// To get specific events with methods like [`on_message_received`] take a look at: [`ListenerAdapter`]
@@ -38,7 +45,7 @@ pub trait EventListener<I: Any + Send, O: Any + Send, E: ?Sized + Sealed = dyn G
     /// [`ListenerAdapter`]: crate::hooks::ListenerAdapter
     async fn on_generic_event(
         &mut self,
-        channel: &mut BufferedChannel<O, I>,
+        channel: &mut BufferedChannel<N, P>,
         event: Box<E>,
     ) -> io::Result<()> {
         channel.on_generic_event(E::upcast(event));
@@ -55,7 +62,7 @@ pub trait EventListener<I: Any + Send, O: Any + Send, E: ?Sized + Sealed = dyn G
     /// [`NotConnected`]: io::ErrorKind::NotConnected
     async fn handle_event(
         &mut self,
-        channel: &mut BufferedChannel<O, I>,
+        channel: &mut BufferedChannel<N, P>,
         event: Box<E>,
     ) -> io::Result<()> {
         channel.send_event(E::upcast(event))

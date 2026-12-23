@@ -109,6 +109,8 @@ impl Requester<BytesMut> for SocketSink {
 impl EventManager for Rc<BufferedSink> {
     type Output = BytesMut;
 
+    type Input = BytesMut;
+
     fn events(&self) -> &EventQueue<BytesMut> {
         &self.events
     }

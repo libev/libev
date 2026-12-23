@@ -81,9 +81,11 @@ pub type EventManagerProvider = Arc<
 pub trait EventManager: 'static {
     type Output: Any + Send;
 
+    type Input: Any + Send;
+
     fn events(&self) -> &EventQueue<Self::Output>;
 
-    fn channel(&self) -> Parent<Self::Output>;
+    fn channel(&self) -> Parent<Self::Input>;
 
     fn position(&self) -> usize;
 

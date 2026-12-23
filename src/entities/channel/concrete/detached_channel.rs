@@ -49,7 +49,7 @@ pub struct DetachedChannel<P: EventManager> {
     thread_channel: ThreadChannel<BytesMut, BytesMut>,
     events: Rc<EventQueue<BytesMut>>,
     listeners: P,
-    parent: Parent<P::Output>,
+    parent: Parent<P::Input>,
     messages: Vec<P::Output>,
     is_disconnected: bool,
 }
@@ -120,7 +120,7 @@ impl<P: EventManager> DetachedChannel<P> {
     /// Returns [`NotConnected`] if the channel has been closed, or the error of a listener, which closes the channel.
     ///
     /// [`NotConnected`]: io::ErrorKind::NotConnected
-    pub fn write(&mut self, message: P::Output) -> io::Result<()> {
+    pub fn write(&mut self, message: P::Input) -> io::Result<()> {
         self.send(Command::Write(message, None))
     }
 
@@ -164,7 +164,7 @@ impl<P: EventManager> DetachedChannel<P> {
         messages
     }
 
-    fn send(&mut self, command: Command<P::Output>) -> io::Result<()> {
+    fn send(&mut self, command: Command<P::Input>) -> io::Result<()> {
         if self.is_disconnected {
             return Err(io::ErrorKind::NotConnected.into());
         }
@@ -253,6 +253,7 @@ fn socket_pool() -> io::Result<ScheduledThreadPoolExecutor> {
 mod tests {
     use super::*;
     use crate::entities::channel::middleman::BufferedChannel;
+    use crate::events::GenericEvent;
     use crate::hooks::{EventListener, ListenerAdapter};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -359,5 +360,43 @@ mod tests {
             .on_message_received(BytesMut::from(&b"ping"[..]))
             .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::NotConnected);
+    }
+
+    /// Decodes the messages to strings and encodes the lengths that are written.
+    #[derive(Clone)]
+    struct LengthCodec;
+
+    impl EventListener<BytesMut, usize, dyn GenericEvent, String, BytesMut> for LengthCodec {}
+
+    impl ListenerAdapter<BytesMut, usize, dyn GenericEvent, String, BytesMut> for LengthCodec {
+        async fn on_message_received(
+            &mut self,
+            channel: &mut BufferedChannel<String, BytesMut>,
+            message: BytesMut,
+        ) -> io::Result<()> {
+            channel.on_message_received(String::from_utf8_lossy(&message).into_owned());
+            Ok(())
+        }
+
+        async fn write(
+            &mut self,
+            channel: &mut BufferedChannel<String, BytesMut>,
+            message: usize,
+        ) -> io::Result<()> {
+            channel.write(BytesMut::from(message.to_string().as_bytes()))
+        }
+    }
+
+    #[test]
+    fn message_types() {
+        let builder = DefaultSocketManagerBuilder::new().add_event_listener(LengthCodec);
+        let mut channel = DetachedChannel::new(builder).unwrap();
+        channel
+            .on_message_received(BytesMut::from(&b"ping"[..]))
+            .unwrap();
+        assert_eq!(channel.received_messages(), ["ping"]);
+        channel.write(4).unwrap();
+        channel.flush().unwrap();
+        assert_eq!(channel.sent_messages(), [&b"4"[..]]);
     }
 }
