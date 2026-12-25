@@ -32,7 +32,6 @@ use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::time::Duration;
 
 const EVENTFD_TOKEN: u64 = u64::MAX;
-const RINGFD_TOKEN: u64 = u64::MAX - 1;
 
 pub struct CompletionService {
     ring: IoUring,
@@ -127,19 +126,21 @@ impl CompletionService {
                 );
                 self.enqueue_sqe(read.build().user_data(EVENTFD_TOKEN))?;
             }
-            let delay = Duration::from_millis(timeout as u64);
-            let timespec = types::Timespec::new()
-                .sec(delay.as_secs())
-                .nsec(delay.subsec_nanos());
-            if timeout != u32::MAX {
-                self.enqueue_sqe(
-                    opcode::Timeout::new(&timespec)
-                        .count(1)
-                        .build()
-                        .user_data(RINGFD_TOKEN),
-                )?;
+            if timeout == u32::MAX {
+                self.submit_and_wait(1)?;
+            } else {
+                let delay = Duration::from_millis(timeout as u64);
+                let timespec = types::Timespec::new()
+                    .sec(delay.as_secs())
+                    .nsec(delay.subsec_nanos());
+                let args = types::SubmitArgs::new().timespec(&timespec);
+                if let Err(error) = self.ring.submitter().submit_with_args(1, &args) {
+                    let errno = error.raw_os_error().map(Errno::from_raw_os_error);
+                    if errno != Some(Errno::TIME) && errno != Some(Errno::INTR) {
+                        return Err(error);
+                    }
+                }
             }
-            self.submit_and_wait(1)?;
         } else {
             self.submit()?;
         }
@@ -155,7 +156,6 @@ impl CompletionService {
                 callback(res, flags, id as u64);
                 count += 1;
             }
-            RINGFD_TOKEN => {}
             user_data => {
                 callback(res, flags, user_data);
                 count += 1;
