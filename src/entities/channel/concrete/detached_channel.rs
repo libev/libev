@@ -255,6 +255,7 @@ mod tests {
     use crate::entities::channel::middleman::BufferedChannel;
     use crate::events::GenericEvent;
     use crate::hooks::{EventListener, ListenerAdapter};
+    use crate::utils::BufferedFilter;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// Passes every message on, and records the ready and disconnect events.
@@ -385,6 +386,10 @@ mod tests {
         ) -> io::Result<()> {
             channel.write(BytesMut::from(message.to_string().as_bytes()))
         }
+
+        fn filter(&self, _: &mut BufferedChannel<String, BytesMut>, message: &BytesMut) -> bool {
+            message != &b"drop"[..]
+        }
     }
 
     #[test]
@@ -398,5 +403,65 @@ mod tests {
         channel.write(4).unwrap();
         channel.flush().unwrap();
         assert_eq!(channel.sent_messages(), [&b"4"[..]]);
+    }
+
+    /// Uppercases the received messages which start with `!`, and passes the other messages on.
+    #[derive(Clone)]
+    struct ShoutAdapter;
+
+    impl EventListener<BytesMut, BytesMut> for ShoutAdapter {}
+
+    impl ListenerAdapter<BytesMut, BytesMut> for ShoutAdapter {
+        async fn on_message_received(
+            &mut self,
+            channel: &mut BufferedChannel<BytesMut, BytesMut>,
+            message: BytesMut,
+        ) -> io::Result<()> {
+            channel.on_message_received(BytesMut::from(&message.to_ascii_uppercase()[..]));
+            Ok(())
+        }
+
+        async fn write(
+            &mut self,
+            channel: &mut BufferedChannel<BytesMut, BytesMut>,
+            message: BytesMut,
+        ) -> io::Result<()> {
+            channel.write(message)
+        }
+
+        fn filter(
+            &self,
+            channel: &mut BufferedChannel<BytesMut, BytesMut>,
+            message: &BytesMut,
+        ) -> bool {
+            BufferedFilter::new(|_, message: &BytesMut| message.starts_with(b"!"))
+                .filter(channel, message)
+        }
+    }
+
+    #[test]
+    fn filter() {
+        let builder = DefaultSocketManagerBuilder::new().add_event_listener(ShoutAdapter);
+        let mut channel = DetachedChannel::new(builder).unwrap();
+        channel
+            .on_message_received(BytesMut::from(&b"!ping"[..]))
+            .unwrap();
+        channel
+            .on_message_received(BytesMut::from(&b"pong"[..]))
+            .unwrap();
+        assert_eq!(channel.received_messages(), [&b"!PING"[..], &b"pong"[..]]);
+    }
+
+    #[test]
+    fn filter_message_types() {
+        let builder = DefaultSocketManagerBuilder::new().add_event_listener(LengthCodec);
+        let mut channel = DetachedChannel::new(builder).unwrap();
+        channel
+            .on_message_received(BytesMut::from(&b"drop"[..]))
+            .unwrap();
+        channel
+            .on_message_received(BytesMut::from(&b"ping"[..]))
+            .unwrap();
+        assert_eq!(channel.received_messages(), ["ping"]);
     }
 }

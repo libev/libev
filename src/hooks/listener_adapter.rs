@@ -17,7 +17,7 @@
 use crate::entities::channel::middleman::BufferedChannel;
 use crate::events::{GenericEvent, Sealed};
 use crate::hooks::EventListener;
-use crate::utils::FileUpload;
+use crate::utils::{BufferedFilter, FileUpload};
 use std::any::Any;
 use std::io;
 
@@ -115,5 +115,15 @@ pub trait ListenerAdapter<
     async fn close(&mut self, channel: &mut BufferedChannel<N, P>) -> io::Result<()> {
         channel.close();
         Ok(())
+    }
+
+    /// Decides whether the specified message from the socket side should be handled by [`on_message_received`],
+    /// which by default is every message.
+    ///
+    /// If the message is not handled, it is passed on to the next listener when `N` is `I`, and dropped otherwise.
+    ///
+    /// [`on_message_received`]: Self::on_message_received
+    fn filter(&self, channel: &mut BufferedChannel<N, P>, message: &I) -> bool {
+        BufferedFilter::ALL.filter(channel, message)
     }
 }

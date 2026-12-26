@@ -24,7 +24,8 @@ use crate::utils::Buffer;
 use crate::utils::cache::ChannelCacheView;
 use crate::utils::concurrent::ScheduledExecutorService;
 use bytes::BytesMut;
-use std::any::Any;
+use log::debug;
+use std::any::{Any, type_name};
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::io;
@@ -131,7 +132,14 @@ impl<P: EventManager> EventManagerProxy for RefCell<P> {
             let mut data = Ok(true);
             while let Ok(true) = data {
                 data = self.borrow_mut().handle().await;
-                self.borrow().events().clear();
+                while let Some(payload) = self.borrow().events().pop_front() {
+                    if let Payload::Message(_) = payload {
+                        debug!(
+                            "Received message with unhandled type: {}",
+                            type_name::<P::Output>()
+                        );
+                    }
+                }
             }
             if data.is_err() {
                 channel.buffer().borrow_mut().close();
