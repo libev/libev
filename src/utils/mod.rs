@@ -29,3 +29,5 @@ pub(crate) use event_manager::{
 };
 mod interfaced_event_manager;
 pub(crate) use interfaced_event_manager::InterfacedEventManager;
+mod buffered_filter;
+pub use buffered_filter::BufferedFilter;
