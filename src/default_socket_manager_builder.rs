@@ -196,7 +196,8 @@ impl<P: EventManager> DefaultSocketManagerBuilder<P> {
     }
 
     /// Sets the maximum time that [`shutdown`](crate::ManagerBase::shutdown) and a closed channel wait for pending
-    /// messages, before the connections are closed and the pools are shut down.
+    /// messages, before the connections are closed and the pools are shut down. A closed channel also waits this long
+    /// for the other side to close the connection.
     ///
     /// Default: `15` seconds
     pub fn set_shutdown_timeout(mut self, shutdown_timeout: Duration) -> Self {

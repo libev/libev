@@ -287,6 +287,9 @@ impl<N, P> BufferedChannel<N, P> {
     ///
     /// The connection is closed after all pending messages have been sent. After it is closed the channel can not be
     /// used anymore.
+    ///
+    /// Data that is received after that is discarded, until the other side closes the connection or the
+    /// [shutdown timeout](crate::DefaultSocketManagerBuilder::set_shutdown_timeout) has elapsed.
     pub fn close(&mut self) {
         send(&self.parent, Command::Close).ok();
     }
