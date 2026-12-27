@@ -41,6 +41,8 @@ pub struct SocketChannel {
     attachment: Option<AttachedFile>,
     flags: u32,
     closing: bool,
+    disconnecting: bool,
+    is_shutdown: bool,
     connection: ConnectFuture,
 }
 
@@ -101,6 +103,8 @@ impl SocketChannel {
             attachment: None,
             flags: 0,
             closing: false,
+            disconnecting: false,
+            is_shutdown: false,
             connection,
         }
     }
@@ -231,6 +235,22 @@ impl SocketChannel {
         self.execute(manager)
     }
 
+    /// Ends the output of a closed channel, and discards what is received until the other side ends its own. A socket
+    /// that is closed with data left to read resets the connection, and the data that was sent to it is lost.
+    fn disconnect(&mut self, manager: &mut ScheduledExecutorService) -> io::Result<bool> {
+        if self.socket.shutdown(Shutdown::Write).is_err() {
+            return Ok(false);
+        }
+        self.disconnecting = true;
+        if !self.closing {
+            self.closing = true;
+            manager.close_after(self.channel.socket_manager().shutdown_timeout());
+        }
+        self.enable_flag(manager, READABLE)?;
+        self.channel.close(manager);
+        Ok(true)
+    }
+
     fn read(&mut self, manager: &mut ScheduledExecutorService) -> io::Result<bool> {
         let buffer_size = self.channel.socket_manager().buffer_size();
         for _ in 0..self.channel.socket_manager().chunk_limit() {
@@ -241,6 +261,7 @@ impl SocketChannel {
             };
             match data {
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Ok((length, _)) if length > 0 && self.disconnecting => {}
                 Ok((length, message)) if length > 0 => {
                     self.channel.read(manager, message);
                     if length < buffer_size || self.channel.is_connected() || {
@@ -263,6 +284,9 @@ impl SocketChannel {
 
 impl SocketHandler for SocketChannel {
     fn execute(&mut self, manager: &mut ScheduledExecutorService) -> io::Result<bool> {
+        if self.disconnecting {
+            return Ok(!self.is_shutdown && !self.channel.buffer().borrow().is_input_shutdown());
+        }
         self.channel.execute(manager);
         if self.channel.buffer().borrow().is_input_shutdown() {
             if !self.channel.is_connected() {
@@ -296,7 +320,17 @@ impl SocketHandler for SocketChannel {
             self.closing = true;
             manager.close_after(self.channel.socket_manager().shutdown_timeout());
         }
-        Ok(is_open || !self.is_idle())
+        if is_open || !self.is_idle() {
+            return Ok(true);
+        }
+        // A close timeout of zero asks for the connection to be reset
+        if self.is_shutdown
+            || self.channel.buffer().borrow().is_input_shutdown()
+            || self.channel.socket_manager().close_timeout() == Some(Duration::ZERO)
+        {
+            return Ok(false);
+        }
+        self.disconnect(manager)
     }
 
     fn socket(&self) -> BorrowedFd<'_> {
@@ -339,6 +373,7 @@ impl SocketHandler for SocketChannel {
     }
 
     fn shutdown(&mut self, manager: &mut ScheduledExecutorService) -> io::Result<bool> {
+        self.is_shutdown = true;
         self.channel.buffer().borrow_mut().close();
         self.execute(manager)
     }
@@ -350,11 +385,17 @@ impl SocketHandler for SocketChannel {
             self.connection.failed(&error);
             return Ok(false);
         }
+        if self.disconnecting {
+            return Ok(true);
+        }
         self.channel.check_expired(manager);
         self.execute(manager)
     }
 
     fn close(&mut self, manager: &mut ScheduledExecutorService) {
-        self.channel.close(manager);
+        // A disconnecting channel has been closed for its listeners already
+        if !self.disconnecting {
+            self.channel.close(manager);
+        }
     }
 }

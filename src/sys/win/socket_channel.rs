@@ -59,6 +59,7 @@ impl SocketChannel {
             };
             match data {
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Ok((length, _)) if length > 0 && self.state.disconnecting => {}
                 Ok((length, message)) if length > 0 => {
                     self.state.channel.read(manager, message);
                     self.send(manager)?;

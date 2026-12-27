@@ -1571,6 +1571,47 @@ fn close() {
 }
 
 #[test]
+fn close_sending() {
+    let server = DefaultSocketManagerBuilder::new()
+        .set_socket_pool(shard_manager(1))
+        .set_worker_pool(shard_manager(1))
+        .add_event_listener(MessageReceivedAdapter)
+        .build()
+        .unwrap();
+    let address = server.bind("127.0.0.1:0").unwrap();
+
+    let mut client = TcpStream::connect(address).unwrap();
+    client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    client.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+    client.write_all(&payload(16 * 1024 * 1024, 0)).unwrap();
+    let mut response = Vec::new();
+    client.read_to_end(&mut response).unwrap();
+    assert!(!response.is_empty());
+}
+
+#[test]
+fn close_timeout() {
+    let server = DefaultSocketManagerBuilder::new()
+        .set_socket_pool(shard_manager(1))
+        .set_worker_pool(shard_manager(1))
+        .set_shutdown_timeout(Duration::from_secs(1))
+        .add_event_listener(SessionInvalidateAdapter)
+        .build()
+        .unwrap();
+    let address = server.bind("127.0.0.1:0").unwrap();
+
+    let mut client = TcpStream::connect(address).unwrap();
+    client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    assert_eq!(client.read(&mut [0; 1]).unwrap(), 0);
+    let start = Instant::now();
+    while client.write_all(b"ping").is_ok() {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(start.elapsed() >= Duration::from_millis(500));
+}
+
+#[test]
 fn concurrent() {
     let server = DefaultSocketManagerBuilder::new()
         .set_socket_pool(shard_manager(1))

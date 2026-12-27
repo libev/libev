@@ -77,6 +77,7 @@ impl SocketChannel {
         self.state.receiving = more;
         self.cancelling &= more;
         match body {
+            Some(_) if self.state.disconnecting => {}
             Some(message) => self.state.channel.read(manager, message),
             None => self.state.channel.buffer().borrow_mut().shutdown_input(),
         }

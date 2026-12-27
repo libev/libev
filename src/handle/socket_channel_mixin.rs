@@ -35,6 +35,8 @@ pub(crate) struct SocketChannelState {
     pub(crate) sending: Option<usize>,
     pub(crate) receiving: bool,
     pub(crate) closing: bool,
+    pub(crate) disconnecting: bool,
+    is_shutdown: bool,
     connection: ConnectFuture,
 }
 
@@ -60,6 +62,8 @@ impl SocketChannelState {
             sending: None,
             receiving: false,
             closing: false,
+            disconnecting: false,
+            is_shutdown: false,
             connection: ConnectFuture::none(),
         }
     }
@@ -136,6 +140,22 @@ pub(crate) trait SocketChannelMixin: Sized {
         manager: &mut ScheduledExecutorService,
         attachment: AttachedFile,
     ) -> io::Result<()>;
+
+    /// Ends the output of a closed channel, and discards what is received until the other side ends its own. A socket
+    /// that is closed with data left to read resets the connection, and the data that was sent to it is lost.
+    fn disconnect(&mut self, manager: &mut ScheduledExecutorService) -> io::Result<bool> {
+        if self.state().socket.shutdown(Shutdown::Write).is_err() {
+            return Ok(false);
+        }
+        let state = self.state_mut();
+        state.disconnecting = true;
+        if !state.closing {
+            state.closing = true;
+            manager.close_after(state.channel.socket_manager().shutdown_timeout());
+        }
+        state.channel.close(manager);
+        SocketHandler::execute(self, manager)
+    }
 
     fn send(&mut self, manager: &mut ScheduledExecutorService) -> io::Result<()> {
         while self.state().sending.is_none() {
@@ -228,6 +248,15 @@ impl<T: SocketChannelMixin> SocketHandler for T {
 
     fn execute(&mut self, manager: &mut ScheduledExecutorService) -> io::Result<bool> {
         let channel = Rc::clone(&self.state().channel);
+        if self.state().disconnecting {
+            let is_open =
+                !self.state().is_shutdown && !channel.buffer().borrow().is_input_shutdown();
+            if is_open && !self.state().receiving {
+                self.do_begin_read(manager)?;
+                self.state_mut().receiving = true;
+            }
+            return Ok(is_open);
+        }
         channel.execute(manager);
         if channel.buffer().borrow().is_input_shutdown() {
             if !channel.is_connected() {
@@ -261,10 +290,21 @@ impl<T: SocketChannelMixin> SocketHandler for T {
             self.state_mut().closing = true;
             manager.close_after(channel.socket_manager().shutdown_timeout());
         }
-        Ok(is_open || self.state().sending.is_some())
+        if is_open || self.state().sending.is_some() {
+            return Ok(true);
+        }
+        // A close timeout of zero asks for the connection to be reset
+        if is_input_shutdown
+            || self.state().is_shutdown
+            || channel.socket_manager().close_timeout() == Some(Duration::ZERO)
+        {
+            return Ok(false);
+        }
+        self.disconnect(manager)
     }
 
     fn shutdown(&mut self, manager: &mut ScheduledExecutorService) -> io::Result<bool> {
+        self.state_mut().is_shutdown = true;
         self.state().channel.buffer().borrow_mut().close();
         self.execute(manager)
     }
@@ -276,12 +316,18 @@ impl<T: SocketChannelMixin> SocketHandler for T {
             self.state_mut().connect_failed(&error);
             return Ok(false);
         }
+        if self.state().disconnecting {
+            return Ok(true);
+        }
         self.state().channel.check_expired(manager);
         self.execute(manager)
     }
 
     fn close(&mut self, manager: &mut ScheduledExecutorService) {
-        self.state().channel.close(manager);
+        // A disconnecting channel has been closed for its listeners already
+        if !self.state().disconnecting {
+            self.state().channel.close(manager);
+        }
         self.do_close(manager);
     }
 }
