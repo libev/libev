@@ -60,7 +60,7 @@ impl<T> CommandQueue<T> {
 impl<T> Default for CommandQueue<T> {
     fn default() -> Self {
         Self {
-            commands: RefCell::default(),
+            commands: RefCell::new(VecDeque::with_capacity(1)),
         }
     }
 }

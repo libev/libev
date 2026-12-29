@@ -61,7 +61,7 @@ impl<T> EventQueue<T> {
 impl<T> Default for EventQueue<T> {
     fn default() -> Self {
         Self {
-            events: RefCell::default(),
+            events: RefCell::new(VecDeque::with_capacity(1)),
         }
     }
 }
