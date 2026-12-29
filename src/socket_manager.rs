@@ -36,8 +36,8 @@ use typedmap::TypedDashMap;
 /// To create new instances use the [`DefaultSocketManagerBuilder`](crate::DefaultSocketManagerBuilder).
 #[derive(Clone)]
 pub struct SocketManager {
-    threading_config: ThreadingConfig,
-    socket_config: SocketConfig,
+    threading_config: Arc<ThreadingConfig>,
+    socket_config: Arc<SocketConfig>,
     provider: EventManagerProvider,
     context_map: Arc<OnceLock<TypedDashMap>>,
     channel_cache: Arc<ChannelCacheView>,
@@ -50,8 +50,8 @@ impl SocketManager {
         provider: EventManagerProvider,
     ) -> Self {
         Self {
-            threading_config,
-            socket_config,
+            threading_config: Arc::new(threading_config),
+            socket_config: Arc::new(socket_config),
             provider,
             context_map: Arc::default(),
             channel_cache: Arc::default(),
