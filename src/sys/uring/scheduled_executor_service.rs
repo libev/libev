@@ -66,9 +66,9 @@ pub(crate) fn close(manager: &mut ScheduledExecutorService, port: &CompletionSer
         }
     }
     while manager.array.response_total > 0 {
-        let data = port.poll(u32::MAX, |_, _, user_data| {
+        let data = port.poll(u32::MAX, |_, flags, user_data| {
             let key = (user_data >> 32) as usize;
-            if key > SHUTDOWN {
+            if key > SHUTDOWN && !cqueue::more(flags) {
                 manager.array.response_total -= 1;
                 manager.array.writes.remove(&key);
                 manager.array.addresses.remove(&key);
@@ -536,5 +536,26 @@ mod tests {
         manager.close();
         assert_eq!(manager.array.response_total, 0);
         assert_eq!(client.read(&mut [0; 4]).unwrap_or(0), 0);
+    }
+
+    #[test]
+    fn close_multishot() {
+        let mut manager = manager();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (stream, _) = listener.accept().unwrap();
+        manager.register(Box::new(EchoChannel { stream })).unwrap();
+        manager.schedule(Duration::from_millis(10), |_| ());
+        manager.run_worker().unwrap();
+
+        // Two completions of the multishot request wait in the queue, while only one request is pending.
+        for count in 1..=2 {
+            client.write_all(b"ping").unwrap();
+            thread::sleep(Duration::from_millis(100));
+            ring(&manager.port).unwrap().submit_and_wait(count).unwrap();
+        }
+
+        manager.close();
+        assert_eq!(manager.array.response_total, 0);
     }
 }
