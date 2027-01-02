@@ -70,8 +70,6 @@ pub(crate) fn close(manager: &mut ScheduledExecutorService, port: &CompletionSer
             let key = (user_data >> 32) as usize;
             if key > SHUTDOWN && !cqueue::more(flags) {
                 manager.array.response_total -= 1;
-                manager.array.writes.remove(&key);
-                manager.array.addresses.remove(&key);
                 manager.array.requests.remove(&user_data);
             }
         });
@@ -79,6 +77,9 @@ pub(crate) fn close(manager: &mut ScheduledExecutorService, port: &CompletionSer
             return;
         }
     }
+    // A completion only tells that its own operation is done, so these are dropped after all of them.
+    manager.array.writes.clear();
+    manager.array.addresses.clear();
 }
 
 fn complete(manager: &mut ScheduledExecutorService, res: i32, flags: u32, user_data: u64) {
